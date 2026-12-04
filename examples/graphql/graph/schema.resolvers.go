@@ -7,10 +7,45 @@ package graph
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"unicode/utf8"
 
-	"github.com/thanhbvha/go-common/examples/graphql/graph/model"
-	"github.com/thanhbvha/go-common/examples/graphql/service"
+	"github.com/thanhbvha/go-common/v2/examples/graphql/graph/model"
+	"github.com/thanhbvha/go-common/v2/examples/graphql/service"
+	common "github.com/thanhbvha/go-common/v2/graphql"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 )
+
+const maxTitleRunes = 200
+
+// CreatePost is the resolver for the createPost field.
+func (r *mutationResolver) CreatePost(ctx context.Context, title string) (*model.Post, error) {
+	authorID, err := callerID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	title = strings.TrimSpace(title)
+	if title == "" || utf8.RuneCountInString(title) > maxTitleRunes {
+		return nil, xerrors.New("BAD_USER_INPUT", "title must be 1..200 characters", 400)
+	}
+	loaders, err := requestLoaders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Authorization: a valid token for a user that does not exist may not write.
+	if _, err := loaders.Users.Load(ctx, authorID); err != nil {
+		if errors.Is(err, common.ErrNotFound) {
+			return nil, xerrors.New("FORBIDDEN", "Not allowed", 403)
+		}
+		return nil, err
+	}
+	post := service.CreatePost(authorID, title)
+	// Mutation fields run one after another in a request, and the loader memoizes
+	// this author's posts after the first read. Drop it so the next one sees this post.
+	loaders.PostsByAuthor.Clear(authorID)
+	return post, nil
+}
 
 // Author is the resolver for the author field.
 func (r *postResolver) Author(ctx context.Context, obj *model.Post) (*model.User, error) {
@@ -31,6 +66,32 @@ func (r *queryResolver) Posts(ctx context.Context, first int, offset int) ([]*mo
 	return page(service.GetPosts(), first, offset)
 }
 
+// User is the resolver for the user field.
+func (r *queryResolver) User(ctx context.Context, id int) (*model.User, error) {
+	loaders, err := requestLoaders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	user, err := loaders.Users.Load(ctx, id)
+	if errors.Is(err, common.ErrNotFound) {
+		return nil, nil // nullable field: a missing user is not an error
+	}
+	return user, err
+}
+
+// Me is the resolver for the me field.
+func (r *queryResolver) Me(ctx context.Context) (*model.User, error) {
+	id, err := callerID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	loaders, err := requestLoaders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return loaders.Users.Load(ctx, id)
+}
+
 // Posts is the resolver for the posts field on User.
 func (r *userResolver) Posts(ctx context.Context, obj *model.User, first int, offset int) ([]*model.Post, error) {
 	if _, err := page([]*model.Post{}, first, offset); err != nil {
@@ -47,6 +108,9 @@ func (r *userResolver) Posts(ctx context.Context, obj *model.User, first int, of
 	return page(posts, first, offset)
 }
 
+// Mutation returns MutationResolver implementation.
+func (r *Resolver) Mutation() MutationResolver { return &mutationResolver{r} }
+
 // Post returns PostResolver implementation.
 func (r *Resolver) Post() PostResolver { return &postResolver{r} }
 
@@ -57,7 +121,8 @@ func (r *Resolver) Query() QueryResolver { return &queryResolver{r} }
 func (r *Resolver) User() UserResolver { return &userResolver{r} }
 
 type (
-	postResolver  struct{ *Resolver }
-	queryResolver struct{ *Resolver }
-	userResolver  struct{ *Resolver }
+	mutationResolver struct{ *Resolver }
+	postResolver     struct{ *Resolver }
+	queryResolver    struct{ *Resolver }
+	userResolver     struct{ *Resolver }
 )

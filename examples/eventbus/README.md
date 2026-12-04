@@ -1,241 +1,185 @@
 # EventBus examples
 
-These examples use the current explicit EventBus API and the completed Memory,
-Redis, NATS JetStream, and Kafka transports. Start with the all-in-one program;
-then use the separate producer, worker, subscriber, and administrator programs
-to see process boundaries.
+Runnable programs for the `eventbus` module. All payloads and addresses are synthetic local-development defaults. Never put credentials in flags, URLs, logs, headers or payloads; keep them in the process environment.
 
-All payloads and addresses are synthetic local-development defaults. Do not put
-credentials in command-line flags, URLs, logs, message headers, or payloads.
+| Program | Needs a broker | Shows |
+| --- | --- | --- |
+| [`v2`](v2/README.md) | No | Guided tour of the API on the Memory driver |
+| `.` (quickstart) | Optional | Task + event, retry/DLQ/skip, delay, dedupe, headers, stats, graceful drain, on any driver |
+| `producer`, `worker`, `subscriber` | Redis, NATS or Kafka | Process boundaries: competing workers and independent subscriber groups |
+| `admin` | Redis, NATS or Kafka | Statistics and DLQ list/requeue/purge |
+| `observability` | No (an OTLP collector is optional) | OpenTelemetry metrics and tracing, batch, pause/drain/resume, rate limit |
+| `benchmark` | Yes (disposable) | Throughput and latency matrix |
+| [`chaos`](chaos/README.md) | Docker | Fault drills and soak tests |
+
+Start with `v2`:
+
+```powershell
+go run ./examples/eventbus/v2
+```
 
 ## Quickstart
 
-Memory needs no external service. The quickstart now composes the shared
-`config`, `logger`, and `utils/graceful` modules around EventBus:
+Memory needs no external service:
 
 ```powershell
 go run ./examples/eventbus --config ./examples/eventbus/config.example.yaml
-```
-
-The same configuration can be loaded from an env-format file:
-
-```powershell
 go run ./examples/eventbus --config ./examples/eventbus/config.example.env
 ```
 
-Configuration precedence is CLI flags over process environment, then the
-selected file, then built-in local defaults. `EVENTBUS_CONFIG_FILE` can select
-the file instead of `--config`. The examples initialize the repository logger
-in text mode, pass its component adapter to EventBus and broker clients, then
-use `utils/graceful` to drain EventBus, close the application-owned broker
-client, and flush buffered logs in LIFO order.
-
-During shutdown the example logs each lifecycle milestone without exposing
-connection strings or credentials: graceful drain started/completed, driver
-disconnecting/disconnected, and any drain or disconnect failure. For Redis,
-NATS, and Kafka these messages identify the driver through the structured
-`driver` field.
-
-The example namespace is versioned as `example_eventbus_v2`. Earlier revisions
-could create Kafka's `.layout-targeted-v1` control topic with the configured
-data-topic partition count even though that marker must have exactly one
-partition. Kafka cannot reduce partitions. If a custom namespace was used with
-an affected revision, select a new namespace. Alternatively, only in disposable
-local infrastructure, delete that namespace's `.layout-targeted-v1` topic and
-let the fixed driver recreate it; do not delete shared or production topics.
-
-Memory is bounded and process-local. It is suitable for this all-in-one example,
-tests, and local development, but all queued, delayed, dedupe, and DLQ state is
-lost when the process exits. It does not connect separate producer/worker
-processes and is not a durable substitute for Redis, NATS, or Kafka.
-
-The quickstart declares a task and an event, starts one task handler and two
-independent event subscriber groups, then demonstrates:
+The quickstart declares a task and an event, starts one task handler and two event subscriber groups, then exercises:
 
 - typed payload decoding and validation;
-- ACK, deterministic retry, permanent failure to DLQ, and intentional skip;
+- ACK, deterministic retry, permanent failure to DLQ and an intentional skip;
 - `WithDelay` and `WithRunAt`;
-- headers and trace injection;
-- ordering keys;
-- deduplication when advertised by the selected transport;
-- health checks, queue statistics, metrics, tracing, and graceful drain.
+- headers, trace injection and ordering keys;
+- deduplication, when the driver advertises it (Kafka does not, so that step is skipped);
+- health checks, queue statistics, metrics and graceful drain.
 
-Kafka does not advertise deduplication, so that scenario is skipped explicitly.
-The default wait is derived from each driver's delay precision. Override it with
-`--wait`, for example `--wait 12s` when a broker is under load.
+The wait is derived from the driver's delay precision; override it with `--wait` (for example `--wait 12s` on a loaded broker).
 
-## Broker setup
+It composes the repository `config`, `logger` and `utils/graceful` modules around EventBus. On shutdown, cleanup runs in LIFO order: drain EventBus, close the application-owned broker client, flush buffered logs. Each milestone is logged with a structured `driver` field and never includes connection strings or credentials.
 
-The examples connect to existing services; they do not start or destroy broker
-containers. Local plaintext defaults are for development only.
+Memory is bounded and process-local: all queued, delayed, dedupe and DLQ state is lost when the process exits, and it cannot connect separate producer and worker processes.
+
+## Brokers
+
+The programs connect to services you already run; they never start or stop brokers. Plaintext local defaults are for development only.
 
 ```powershell
 go run ./examples/eventbus --driver redis --redis-addr 127.0.0.1:6379
-go run ./examples/eventbus --driver nats --nats-urls nats://127.0.0.1:4222
+go run ./examples/eventbus --driver nats  --nats-urls nats://127.0.0.1:4222
 go run ./examples/eventbus --driver kafka --kafka-brokers 127.0.0.1:9092
 ```
 
+Use a unique `--namespace` for every manual run. Do not `FLUSHDB`, delete shared streams or topics, or purge a DLQ without checking the namespace.
+
+The default namespace is `example_eventbus_v2`. Kafka's `.layout-targeted-v1` control topic must have exactly one partition, and Kafka cannot reduce partitions; the driver refuses to start otherwise. If a namespace has a control topic with another partition count, pick a new namespace, or, only on disposable local infrastructure, delete that namespace's `.layout-targeted-v1` topic and let the driver recreate it. Never do this on shared or production topics.
+
 ## Configuration
 
-Use `--config <path>` with `.yaml`, `.yml`, or env-format files. The committed
-`config.example.yaml` and `config.example.env` contain only non-secret local
-development defaults. Do not put passwords, tokens, credentials, or production
-addresses in committed configuration files.
+Precedence: CLI flags, then process environment, then the file chosen with `--config` (or `EVENTBUS_CONFIG_FILE`), then built-in defaults. Files may be `.yaml`, `.yml` or env-format. `config.example.yaml` and `config.example.env` hold only non-secret local defaults; do not commit secrets or production addresses to them.
 
-The config module also maps nested dots/dashes to underscores and applies the
-`EVENTBUS_` prefix to process environment variables:
+Process environment variables use the `EVENTBUS_` prefix:
 
 | Variable | Purpose |
 | --- | --- |
-| `EVENTBUS_DRIVER` | `memory`, `redis`, `nats`, or `kafka` |
-| `EVENTBUS_CONFIG_FILE` | Optional `.yaml`, `.yml`, or env-format config path |
+| `EVENTBUS_DRIVER` | `memory`, `redis`, `nats` or `kafka` |
+| `EVENTBUS_CONFIG_FILE` | Optional config file path |
 | `EVENTBUS_NAMESPACE` | Isolates all example topology names |
-| `EVENTBUS_REDIS_ADDR` | Redis `host:port` |
-| `EVENTBUS_REDIS_PASSWORD` | Redis authentication secret |
-| `EVENTBUS_NATS_URLS` | Comma-separated NATS URLs |
-| `EVENTBUS_NATS_CREDS_FILE` | NATS credentials file path |
-| `EVENTBUS_NATS_NKEY_FILE` | NATS NKey seed file path |
+| `EVENTBUS_PROFILE` | Empty or `production` (also `--profile`) |
+| `EVENTBUS_WAIT` | How long a finite demo waits (also `--wait`) |
+| `EVENTBUS_REDIS_ADDR`, `EVENTBUS_REDIS_PASSWORD` | Redis `host:port` and secret |
+| `EVENTBUS_NATS_URLS` | Comma-separated NATS URLs (credentials in URLs are rejected) |
+| `EVENTBUS_NATS_CREDS_FILE`, `EVENTBUS_NATS_NKEY_FILE` | NATS credentials / NKey seed file paths |
 | `EVENTBUS_KAFKA_BROKERS` | Comma-separated Kafka brokers |
-| `EVENTBUS_KAFKA_TLS` | Enable TLS with a minimum of TLS 1.2 |
-| `EVENTBUS_KAFKA_SASL_MECHANISM` | `plain`, `scram-sha-256`, `scram-sha-512`, or `oauthbearer` |
-| `EVENTBUS_KAFKA_SASL_USERNAME` | Kafka SASL username |
-| `EVENTBUS_KAFKA_SASL_PASSWORD` | Kafka SASL password |
-| `EVENTBUS_KAFKA_SASL_TOKEN` | Static OAuth bearer token |
+| `EVENTBUS_KAFKA_TLS` | Enable TLS (minimum TLS 1.2) |
+| `EVENTBUS_KAFKA_SASL_MECHANISM` | `plain`, `scram-sha-256`, `scram-sha-512` or `oauthbearer` |
+| `EVENTBUS_KAFKA_SASL_USERNAME`, `EVENTBUS_KAFKA_SASL_PASSWORD`, `EVENTBUS_KAFKA_SASL_TOKEN` | Kafka SASL secrets |
 
-CLI flags remain useful for one-off overrides, for example:
+The flags `--config`, `--driver`, `--namespace`, `--profile`, `--redis-addr`, `--nats-urls`, `--kafka-brokers`, `--kafka-tls` and `--wait` are shared by every program.
 
-```powershell
-go run ./examples/eventbus --config ./examples/eventbus/config.example.yaml --driver redis --namespace demo_config
-```
+Kafka SASL requires TLS in these examples. A real deployment must also configure trusted CA roots and, if needed, client certificates in an application-owned `tls.Config`; the examples never disable certificate verification.
 
-Keep credentials in the process environment. They are loaded through the same
-typed config struct but are intentionally absent from both example files and
-must never be passed in flags, URLs, logs, headers, or payloads.
-
-The Kafka example requires TLS whenever SASL is enabled. Production deployments
-must also configure trusted CA roots and, when needed, client certificates in
-application-owned `tls.Config`; the example intentionally does not invent or
-disable certificate verification.
+`--profile production` opens the bus with the EventBus production profile. Because the demo runs against single-node local brokers it accepts the cluster-only rules through `Config.ProfileExceptions`, each with a reason; see `applyProductionProfile` in `internal/demo/runtime.go` and the [production profile](../../eventbus/reference/README.md#production-profile) for what a real deployment sets instead.
 
 ## Separate processes
 
-Memory is process-local, so use Redis, NATS, or Kafka for these commands. Keep
-the driver and namespace identical in every terminal.
-
-Start two task workers to demonstrate competing consumption:
+Memory is process-local, so use Redis, NATS or Kafka here. Keep the driver and namespace identical in every terminal.
 
 ```powershell
+# two competing task workers
 go run ./examples/eventbus/worker --driver redis --namespace demo_workers
 go run ./examples/eventbus/worker --driver redis --namespace demo_workers
-```
 
-Start two independent fan-out subscriber groups:
-
-```powershell
+# two independent subscriber groups
 go run ./examples/eventbus/subscriber --driver redis --namespace demo_workers --group audit
 go run ./examples/eventbus/subscriber --driver redis --namespace demo_workers --group notification
-```
 
-Publish one task and one event:
-
-```powershell
+# publish one task and one event
 go run ./examples/eventbus/producer --driver redis --namespace demo_workers --mode ack
 ```
 
-Valid task modes are `ack`, `retry`, `permanent`, `skip`, and `slow`. Retry fails
-only on attempt one, making the example deterministic. Run two subscriber
-instances with the same `--group` to demonstrate competing instances within one
-fan-out group.
+Task modes: `ack`, `retry`, `permanent`, `skip`, `slow`. `retry` fails only on attempt one, so the run is deterministic. Start two subscribers with the same `--group` to see instances competing inside one group.
 
-Workers and subscribers use `utils/graceful` to wait for `Ctrl+C` or `SIGTERM`.
-Cleanup is registered in LIFO order: stop intake and drain accepted deliveries
-for up to 15 seconds, stop transport schedulers, close the application-owned
-broker client, then flush the logger.
+Workers and subscribers wait for `Ctrl+C` or `SIGTERM`, then drain accepted deliveries for up to 15 seconds, stop schedulers, close the broker client and flush the logger.
 
 ## Statistics and DLQ administration
 
-Create a permanent failure first, then inspect it:
+Create a permanent failure, then inspect it:
 
 ```powershell
 go run ./examples/eventbus/producer --driver redis --namespace demo_admin --mode permanent
-go run ./examples/eventbus/worker --driver redis --namespace demo_admin
-go run ./examples/eventbus/admin --driver redis --namespace demo_admin --action stats
-go run ./examples/eventbus/admin --driver redis --namespace demo_admin --action dlq-count
-go run ./examples/eventbus/admin --driver redis --namespace demo_admin --action dlq-list --limit 20
+go run ./examples/eventbus/worker   --driver redis --namespace demo_admin
+go run ./examples/eventbus/admin    --driver redis --namespace demo_admin --action stats
+go run ./examples/eventbus/admin    --driver redis --namespace demo_admin --action dlq-count
+go run ./examples/eventbus/admin    --driver redis --namespace demo_admin --action dlq-list --limit 20
 ```
 
-Use the printed `DeadLetter.ID`, not an application payload ID, for requeue:
+Actions: `stats`, `dlq-count`, `dlq-list` (`--limit` 1 to 1000, `--cursor`), `dlq-requeue` (`--ids`) and `dlq-purge` (`--confirm-count`).
+
+Requeue with the printed `DeadLetter.ID`, not an application payload ID:
 
 ```powershell
 go run ./examples/eventbus/admin --driver redis --namespace demo_admin --action dlq-requeue --ids '<dead-letter-id>'
 ```
 
-Purge is deliberately guarded:
+Purge is guarded: pass the count `dlq-count` printed, and the purge is refused if the count has changed:
 
 ```powershell
-go run ./examples/eventbus/admin --driver redis --namespace demo_admin --action dlq-purge --confirm-purge
+go run ./examples/eventbus/admin --driver redis --namespace demo_admin --action dlq-purge --confirm-count 3
 ```
 
-The administrator prefers cursor pagination when a driver advertises it. Kafka
-DLQ purge is logical: it advances an administration cursor, while physical log
-records remain until broker retention removes them. Kafka requeue requires
-complete per-partition prefixes and administrator operations must be serialized
-across processes.
+The admin prefers cursor pagination when the driver supports it. On Kafka, purge is logical (it advances an admin cursor; physical records stay until retention removes them), and requeue needs complete per-partition prefixes, with administrators serialized across processes.
 
-## OpenTelemetry and operations dashboard
+## OpenTelemetry
 
-With an OTLP gRPC collector listening locally, run the complete metrics/tracing
-adapter example:
+With an OTLP gRPC collector listening locally:
 
 ```powershell
 go run ./examples/eventbus/observability --driver memory --otel-endpoint 127.0.0.1:4317
 ```
 
-It demonstrates the canonical OTel instruments and W3C trace propagation while
-using batch enqueue, pause, topology drain, resume, a local rate limit,
-ordering-key concurrency policy, and payload-size limit. Import
-`eventbus/dashboards/grafana-eventbus.json` after confirming your collector's
-Prometheus name translation.
+It shows the OpenTelemetry instruments and W3C trace propagation, plus batch enqueue, pause, topology drain, resume, a local rate limit, an ordering-key concurrency limit and a payload-size limit. The Grafana dashboard is `eventbus/dashboards/grafana-eventbus.json`; confirm your collector's Prometheus name translation before importing it.
 
-## Capability notes
+## Driver differences
 
 | Behavior | Memory | Redis | NATS | Kafka |
 | --- | --- | --- | --- | --- |
-| Durable across process restart | No | Yes, deployment-dependent | Yes, JetStream storage-dependent | Yes, broker-dependent |
+| Durable across restart | No | Deployment-dependent | JetStream storage-dependent | Broker-dependent |
 | Delay precision | 1 ms | 1 s | 1 s | 5 s |
-| Dedupe | Test-only | Yes | Yes | No |
-| Ordering guarantee | No | No | No | Within a source partition |
-| DLQ admin and statistics | Test-only | Yes | Yes | Yes |
+| Dedupe | Yes (process-local) | Yes | Yes | No |
+| Broker ordering | No | No | No | Within a source partition |
+| DLQ admin and statistics | Yes (process-local) | Yes | Yes | Yes |
 
-All transports are at-least-once. Handlers must be idempotent. Redis can settle
-retry/DLQ atomically in one cluster slot; NATS and Kafka use confirmed
-publish-before-source-settlement and may duplicate after an ambiguous response.
-Kafka retry can reorder relative to later source records even when the ordering
-key keeps records on one partition. Portable pause/resume controls stop only
-local process intake; they are not broker-wide driver capabilities.
+All drivers are at-least-once, so handlers must be idempotent. Pause and resume affect only the local process. The shared demo helper applies driver-specific topology options only to that driver (Redis stream bounds, NATS ACK/fetch bounds, Kafka partitions, replication, retention and fetch wait).
 
-The shared helper applies driver-specific topology options only to that driver:
-Redis stream bounds and blocking, NATS ACK/fetch bounds, and Kafka partitions,
-replication, retention, fetch wait, and bounded delay sweeps.
+## Benchmark
+
+`benchmark` runs a payload × concurrency × workload matrix against one driver and prints machine-readable JSON.
+
+```powershell
+go run ./examples/eventbus/benchmark --driver redis --workload immediate --payload-kb 1 --concurrency 10 --messages 1000
+```
+
+Flags: `--workload` (`immediate`, `delayed`, `retry10`, `retry50`), `--payload-kb` (1, 10, 100), `--concurrency` (1, 10, 100), `--messages`, `--duration` with `--rate` for paced mode, `--preload`, `--timeout`, `--samples-jsonl`, `--heap-profile` and `--goroutine-profile`.
+
+`run-matrix.ps1` / `run-matrix.sh` run all 36 combinations (4 workloads × 3 payloads × 3 concurrencies). Unlike the other programs, they **do** start disposable Docker brokers from `eventbus/testdata/benchmark/compose.yaml` and remove them with their volumes afterwards. They need `go`, `docker`, `jq` and `python3`, and write artifacts under `eventbus/testdata/benchmark/artifacts`. Use `--validate-only` to check the arguments without running anything.
 
 ## Verification
-
-The default verification is broker-free:
 
 ```powershell
 go test ./examples/eventbus/...
 go vet ./examples/eventbus/...
 go test ./eventbus/...
-go vet ./eventbus/...
 ```
 
-For broker-backed manual runs, use a unique namespace. Do not use `FLUSHDB`,
-delete shared streams/topics, or purge a DLQ without reviewing the selected
-namespace and supplying the explicit confirmation flag.
+These need no broker. The benchmark's `performance_test.go` and everything in `chaos` run only with `-tags=integration`.
 
-## Standardized benchmarks
+## Best Practices
 
-`./examples/eventbus/benchmark` runs the Phase 6 payload, concurrency, immediate,
-delayed, and retry matrix against any configured driver and emits machine-readable
-JSON. `run-matrix.ps1` executes all 36 combinations. Durable preload data is not
-automatically deleted; use only disposable infrastructure for large backlogs.
+- All drivers are at least once: handlers must be idempotent.
+- Use a unique `--namespace` per manual run. Never `FLUSHDB`, delete shared streams or topics, or purge a DLQ without checking the namespace.
+- Keep credentials in the process environment, never in flags, URLs, logs, headers or payloads.
+- Kafka SASL requires TLS; never disable certificate verification. Configure trusted roots in an application-owned `tls.Config`.
+- Shut down in order: drain the bus, close the broker client, then flush logs.

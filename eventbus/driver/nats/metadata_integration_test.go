@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	"github.com/nats-io/nats-server/v2/server"
 	gonats "github.com/nats-io/nats.go"
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
-// Regression: consumed NATS deliveries have no transport ID. Before P2.7,
+// Regression: consumed NATS deliveries have no transport ID. Before the fix,
 // retrying two distinct jobs at one deadline wrote the same "timestamp_" KV
 // key, overwriting one accepted job. Exercise the real engine and KV writer.
 func TestEngineRetriesPreserveIDsAtSameDeadline(t *testing.T) {

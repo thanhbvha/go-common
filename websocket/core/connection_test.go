@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/thanhbvha/go-common/websocket/pool"
-	"github.com/thanhbvha/go-common/websocket/pubsub"
+	"github.com/thanhbvha/go-common/v2/websocket/pool"
+	"github.com/thanhbvha/go-common/v2/websocket/pubsub"
 )
 
 type testFrame struct {
@@ -111,6 +111,14 @@ func (m *mockConn) Close() error {
 type lifecycleCoordinator struct {
 	decrements atomic.Int32
 	executor   *pool.PartitionedExecutor
+	authz      Authorizer
+}
+
+func (c *lifecycleCoordinator) GetAuthorizer() Authorizer {
+	if c.authz == nil {
+		return allowAuthorizer{}
+	}
+	return c.authz
 }
 
 func (*lifecycleCoordinator) GetShardID(string) string { return "test-shard" }
@@ -124,6 +132,13 @@ func (c *lifecycleCoordinator) GetEventExecutor() *pool.PartitionedExecutor {
 	return c.executor
 }
 func (c *lifecycleCoordinator) DecrTotalConnections() { c.decrements.Add(1) }
+
+// stopExecutor releases the executor a test coordinator created lazily.
+func (c *lifecycleCoordinator) stopExecutor() {
+	if c.executor != nil {
+		_ = c.executor.Shutdown(context.Background())
+	}
+}
 
 func newRunningTestConnection(t *testing.T, transport *mockConn) (*Connection, *Shard, *lifecycleCoordinator) {
 	t.Helper()
@@ -287,6 +302,12 @@ func TestConnectionQueueFullIsNonBlocking(t *testing.T) {
 	}
 	if time.Since(start) > 100*time.Millisecond {
 		t.Fatal("full queue send blocked")
+	}
+	if connection.IsClosed() {
+		t.Fatal("a single dropped message must not disconnect the client")
+	}
+	for i := int32(1); i < connection.config.SlowConsumerDropThreshold; i++ {
+		connection.Send([]byte("overflow"))
 	}
 	if !connection.IsClosed() {
 		t.Fatal("slow consumer was not disconnected")

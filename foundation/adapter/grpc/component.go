@@ -5,10 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"sync"
 
-	"github.com/thanhbvha/go-common/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation/internal/listen"
 	grpcframework "google.golang.org/grpc"
 )
 
@@ -22,20 +21,7 @@ func Component(name, address string, server *grpcframework.Server) foundation.Co
 // health status, drain timeout and terminal failures stay with the wrapper.
 // A nil callback preserves Component's native GracefulStop/Stop behavior.
 func ComponentWithShutdown(name, address string, server *grpcframework.Server, shutdown func(context.Context) error) foundation.Component {
-	var listener net.Listener
-	var closeOnce sync.Once
-	var closeErr error
-	closeListener := func() error {
-		closeOnce.Do(func() {
-			if listener != nil {
-				closeErr = listener.Close()
-			}
-		})
-		if errors.Is(closeErr, net.ErrClosed) {
-			return nil
-		}
-		return closeErr
-	}
+	var holder listen.Holder
 	return foundation.Component{
 		Name: name,
 		Start: func(ctx context.Context) error {
@@ -45,29 +31,25 @@ func ComponentWithShutdown(name, address string, server *grpcframework.Server, s
 			if address == "" {
 				return errors.New("foundation/grpc: address is required")
 			}
-			bound, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
+			bound, err := listen.Listen(ctx, address)
 			if err != nil {
 				return fmt.Errorf("foundation/grpc: listen on %s: %w", address, err)
 			}
-			listener = bound
+			holder.L = bound
 			return nil
 		},
 		Run: func(ctx context.Context) error {
-			if listener == nil {
+			if holder.L == nil {
 				return errors.New("foundation/grpc: server was not started")
 			}
-			err := server.Serve(listener)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
+			return listen.Result(ctx, server.Serve(holder.L), grpcframework.ErrServerStopped)
 		},
 		Stop: func(ctx context.Context) error {
 			if server == nil {
 				return nil
 			}
 			if shutdown != nil {
-				return errors.Join(shutdown(ctx), closeListener())
+				return errors.Join(shutdown(ctx), holder.Close())
 			}
 			done := make(chan struct{})
 			go func() {
@@ -76,10 +58,10 @@ func ComponentWithShutdown(name, address string, server *grpcframework.Server, s
 			}()
 			select {
 			case <-done:
-				return closeListener()
+				return holder.Close()
 			case <-ctx.Done():
 				server.Stop()
-				return errors.Join(ctx.Err(), closeListener())
+				return errors.Join(ctx.Err(), holder.Close())
 			}
 		},
 	}

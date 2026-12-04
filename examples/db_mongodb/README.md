@@ -441,3 +441,12 @@ Fault tests cover primary step-down, unknown commit response without callback re
 draining before commit, cursor pagination, array filters, unordered writes,
 aggregation streaming, Change Stream resume/filter/cancellation, and rejection of
 wrong passwords, untrusted CAs and plaintext.
+
+## Best Practices
+
+- Reuse clients across requests; the manager owner handles shutdown. Use a deployment-provided URI with authentication and verified TLS, and never log it.
+- Authorize tenant and account filters in domain repositories. Never forward raw request JSON as BSON filters or updates.
+- Build indexes from real query patterns through a controlled migration, never per request.
+- Check matched and deleted counts explicitly; a successful update can affect zero documents.
+- Transaction callbacks can repeat: use the callback session context for every operation, propagate errors and use idempotency or an outbox for external effects.
+- Run the example only against an isolated replica set, never production.

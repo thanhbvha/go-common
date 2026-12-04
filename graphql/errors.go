@@ -3,11 +3,12 @@ package graphql
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/99designs/gqlgen/graphql"
-	"github.com/thanhbvha/go-common/logger"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/xerrors"
+	"github.com/thanhbvha/go-common/v2/logger"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 	"github.com/vektah/gqlparser/v2/gqlerror"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -48,6 +49,20 @@ func ErrorPresenter(ctx context.Context, e error) *gqlerror.Error {
 				}
 			}
 		}
+	}
+	if status == 500 {
+		// The client sees a mask, so operators need a trace. Log only the Go type
+		// and xerrors code: err.Error() may carry connection strings or user data.
+		root := e
+		var wrapped *gqlerror.Error
+		if errors.As(e, &wrapped) && wrapped.Err != nil {
+			root = wrapped.Err // gqlgen wraps resolver errors; report the original type
+		}
+		fields := []any{"error_type", fmt.Sprintf("%T", root), "trace_id", trace.SpanContextFromContext(ctx).TraceID().String()}
+		if custom != nil {
+			fields = append(fields, "error_code", custom.Code)
+		}
+		logger.ErrorWithContext(ctx, "GraphQL internal error masked", fields...)
 	}
 	result.Message = message
 	result.Extensions = map[string]any{"code": code, "http_status": status}

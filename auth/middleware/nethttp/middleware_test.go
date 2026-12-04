@@ -10,9 +10,9 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/auth"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/web/response"
+	"github.com/thanhbvha/go-common/v2/auth"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/web/response"
 )
 
 type genericHTTPClaims struct {
@@ -26,7 +26,7 @@ const (
 )
 
 func TestMiddleware(t *testing.T) {
-	manager, err := auth.NewManager(testJWTSecret)
+	manager, err := auth.NewManagerWithOptions(auth.ManagerOptions{AllowUnboundTokens: true, SecretKey: testJWTSecret})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,20 +90,26 @@ func TestMiddleware(t *testing.T) {
 	}
 }
 
-func TestMiddlewareWithNilManagerFailsClosed(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/profile", nil)
-	req.Header.Set("Authorization", "Bearer token")
-	recorder := httptest.NewRecorder()
-	Middleware(nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("next handler must not be called")
-	})).ServeHTTP(recorder, req)
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d", recorder.Code)
+func TestMiddlewareRejectsNilDependenciesAtConstruction(t *testing.T) {
+	constructors := map[string]func(){
+		"standard":  func() { Middleware(nil) },
+		"encrypted": func() { EncryptedMiddleware(nil, nil) },
+		"generic":   func() { GenericMiddleware[*genericHTTPClaims](nil) },
+	}
+	for name, build := range constructors {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("nil dependency accepted")
+				}
+			}()
+			build()
+		})
 	}
 }
 
 func TestEncryptedMiddlewareUsesAAD(t *testing.T) {
-	manager, err := auth.NewEncryptedManager(testJWTSecret, testAESKey)
+	manager, err := auth.NewEncryptedManagerWithOptions(auth.EncryptedManagerOptions{AllowUnboundTokens: true, SecretKey: testJWTSecret, AESKey: testAESKey})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,9 +167,10 @@ func TestGenericMiddlewareValidatesAndStoresClaims(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 
-	manager, err := auth.NewGenericManagerWithOptions(auth.GenericManagerOptions[*genericHTTPClaims]{
+	manager, err := auth.NewGenericManagerWithOptions(auth.GenericManagerOptions[*genericHTTPClaims]{AllowUnboundTokens: true,
 		SecretKey:   testJWTSecret,
 		Redis:       client,
+		Namespace:   "http-auth-test",
 		MaxLifetime: time.Hour,
 		TokenID:     func(claims *genericHTTPClaims) (string, error) { return claims.ID, nil },
 	})

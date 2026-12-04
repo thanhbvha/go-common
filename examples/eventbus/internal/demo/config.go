@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	commonconfig "github.com/thanhbvha/go-common/config"
+	commonconfig "github.com/thanhbvha/go-common/v2/config"
 )
 
 const (
@@ -20,6 +20,7 @@ type Config struct {
 	ConfigFile        string        `mapstructure:"-"`
 	Driver            string        `mapstructure:"driver"`
 	Namespace         string        `mapstructure:"namespace"`
+	Profile           string        `mapstructure:"profile"` // "" or "production"; see NewBus
 	RedisAddr         string        `mapstructure:"redis_addr"`
 	RedisPassword     string        `mapstructure:"redis_password"`
 	NATSURLs          string        `mapstructure:"nats_urls"`
@@ -86,6 +87,7 @@ func BindFlags(fs *flag.FlagSet, cfg *Config) {
 	fs.StringVar(&cfg.ConfigFile, "config", cfg.ConfigFile, "optional .env or YAML configuration file")
 	fs.StringVar(&cfg.Driver, "driver", cfg.Driver, "transport: memory, redis, nats, or kafka")
 	fs.StringVar(&cfg.Namespace, "namespace", cfg.Namespace, "isolated EventBus namespace")
+	fs.StringVar(&cfg.Profile, "profile", cfg.Profile, `EventBus profile: empty or "production"`)
 	fs.StringVar(&cfg.RedisAddr, "redis-addr", cfg.RedisAddr, "Redis host:port")
 	fs.StringVar(&cfg.NATSURLs, "nats-urls", cfg.NATSURLs, "comma-separated NATS URLs")
 	fs.StringVar(&cfg.KafkaBrokers, "kafka-brokers", cfg.KafkaBrokers, "comma-separated Kafka brokers")

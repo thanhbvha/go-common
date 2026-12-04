@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -19,20 +20,21 @@ import (
 
 	gonats "github.com/nats-io/nats.go"
 	goredis "github.com/redis/go-redis/v9"
-	bus "github.com/thanhbvha/go-common/eventbus"
-	kafkabus "github.com/thanhbvha/go-common/eventbus/driver/kafka"
-	natsbus "github.com/thanhbvha/go-common/eventbus/driver/nats"
-	redisbus "github.com/thanhbvha/go-common/eventbus/driver/redis"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	"github.com/thanhbvha/go-common/examples/websocket/internal/exampleconfig"
-	commonkafka "github.com/thanhbvha/go-common/kafka"
-	adapter "github.com/thanhbvha/go-common/websocket/adapter/nethttp"
-	"github.com/thanhbvha/go-common/websocket/core"
-	bridge "github.com/thanhbvha/go-common/websocket/integration/eventbus"
-	"github.com/thanhbvha/go-common/websocket/limiter"
-	"github.com/thanhbvha/go-common/websocket/routing"
-	natsrouting "github.com/thanhbvha/go-common/websocket/routing/nats"
-	redisrouting "github.com/thanhbvha/go-common/websocket/routing/redis"
+	bus "github.com/thanhbvha/go-common/v2/eventbus"
+	kafkabus "github.com/thanhbvha/go-common/v2/eventbus/driver/kafka"
+	natsbus "github.com/thanhbvha/go-common/v2/eventbus/driver/nats"
+	redisbus "github.com/thanhbvha/go-common/v2/eventbus/driver/redis"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/examples/websocket/internal/exampleconfig"
+	commonkafka "github.com/thanhbvha/go-common/v2/kafka"
+	adapter "github.com/thanhbvha/go-common/v2/websocket/adapter/nethttp"
+	"github.com/thanhbvha/go-common/v2/websocket/core"
+	bridge "github.com/thanhbvha/go-common/v2/websocket/integration/eventbus"
+	"github.com/thanhbvha/go-common/v2/websocket/limiter"
+	"github.com/thanhbvha/go-common/v2/websocket/pubsub"
+	"github.com/thanhbvha/go-common/v2/websocket/routing"
+	natsrouting "github.com/thanhbvha/go-common/v2/websocket/routing/nats"
+	redisrouting "github.com/thanhbvha/go-common/v2/websocket/routing/redis"
 )
 
 type options struct {
@@ -46,11 +48,11 @@ func main() {
 	var o options
 	flag.StringVar(&o.config, "config", os.Getenv("WS_EXAMPLE_CONFIG"), "Optional shared YAML/.env file for gateway limits")
 	flag.StringVar(&o.role, "role", "gateway", "gateway, worker, router, publish or load")
-	flag.StringVar(&o.broker, "broker", "redis", "Legacy shorthand for both drivers: redis or nats")
+	flag.StringVar(&o.broker, "broker", "redis", "Shorthand that sets both drivers: redis or nats")
 	flag.StringVar(&o.eventbusDriver, "eventbus-driver", "", "Business EventBus driver: redis, nats or kafka (defaults to -broker)")
 	flag.StringVar(&o.deliveryDriver, "delivery-driver", "", "Targeted delivery driver: redis or nats (defaults to -broker)")
 	flag.StringVar(&o.kafkaBrokers, "kafka", "127.0.0.1:9092", "Comma-separated Kafka broker addresses")
-	flag.StringVar(&o.namespace, "namespace", "", "Isolate EventBus and routing resources (defaults to legacy namespaces)")
+	flag.StringVar(&o.namespace, "namespace", "", "Isolate EventBus and routing resources (defaults to eventbus and ws-example)")
 	flag.StringVar(&o.redis, "redis", "127.0.0.1:6379", "Redis registry address (required for all combinations)")
 	flag.StringVar(&o.nats, "nats", gonats.DefaultURL, "NATS URL; JetStream required only for NATS EventBus")
 	flag.StringVar(&o.addr, "addr", "127.0.0.1:8080", "gateway HTTP address")
@@ -92,6 +94,12 @@ func (o options) normalized() (options, error) {
 	return o, nil
 }
 func run(ctx context.Context, o options) error {
+	return runWithBus(ctx, o, nil)
+}
+
+// runWithBus exposes startup to the local integration harness without adding
+// an application endpoint or changing the example's public command line.
+func runWithBus(ctx context.Context, o options, started func(bus.Bus)) (runErr error) {
 	var err error
 	o, err = o.normalized()
 	if err != nil {
@@ -122,12 +130,18 @@ func run(ctx context.Context, o options) error {
 		}
 		defer nc.Close()
 	}
+	brokerKey := []byte(os.Getenv("WS_EXAMPLE_BROKER_KEY"))
+	authenticator, err := pubsub.NewAuthenticator("example", map[string][]byte{"example": brokerKey}, pubsub.AuthRequired)
+	if err != nil {
+		return errors.New("WS_EXAMPLE_BROKER_KEY must be at least 32 bytes; it authenticates delivery messages between nodes")
+	}
+	signed := routing.WithMessageAuthenticator(authenticator)
 	var delivery routing.DeliveryTransport
 	switch o.deliveryDriver {
 	case "redis":
-		delivery = redisrouting.NewTransport(rc, prefix)
+		delivery = redisrouting.NewTransport(rc, prefix, signed)
 	case "nats":
-		delivery = natsrouting.NewTransport(nc, prefix)
+		delivery = natsrouting.NewTransport(nc, prefix, signed)
 	}
 	var transportDriver transport.Transport
 	var eventOptions []bus.EventOption
@@ -172,7 +186,7 @@ func run(ctx context.Context, o options) error {
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = b.Drain(shutdown)
+		runErr = errors.Join(runErr, b.Drain(shutdown))
 	}()
 	var gateway *routing.Gateway
 	if o.role == "gateway" {
@@ -221,6 +235,9 @@ func run(ctx context.Context, o options) error {
 	}
 	if err = b.Start(startup); err != nil {
 		return err
+	}
+	if started != nil {
+		started(b)
 	}
 	switch o.role {
 	case "publish":
@@ -295,7 +312,10 @@ func serve(ctx context.Context, gateway *routing.Gateway, publisher routing.Comm
 	if settings != nil {
 		settings.ApplyManagerLimits(&cfg)
 	}
-	manager := core.NewManagerWithConfig(cfg)
+	manager, err := core.NewProductionManager(cfg)
+	if err != nil {
+		return err
+	}
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -306,7 +326,7 @@ func serve(ctx context.Context, gateway *routing.Gateway, publisher routing.Comm
 		upgradeRate, upgradeBurst, perIP = settings.UpgradeRate, settings.UpgradeBurst, settings.MaxConnectionsPerIP
 	}
 	h := adapter.NewHandler(adapter.Config{Manager: manager,
-		RateLimiter: limiter.NewRateLimiter(upgradeRate, upgradeBurst), ConnectionLimiter: limiter.NewConnectionLimiter(perIP),
+		IPRateLimiter: limiter.NewKeyedRateLimiter(upgradeRate, upgradeBurst, 0, 0), ConnectionLimiter: limiter.NewConnectionLimiter(perIP),
 		AuthenticateIdentity: func(r *http.Request) (core.Identity, error) {
 			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 				return core.Identity{}, core.ErrUnauthorized
@@ -320,16 +340,20 @@ func serve(ctx context.Context, gateway *routing.Gateway, publisher routing.Comm
 		}})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", h.HandleUpgrade)
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		if !manager.Readiness().Ready {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-	})
+	// Liveness must not depend on brokers or draining, or an outage restarts
+	// healthy nodes. Readiness gates traffic. /health is kept as readiness.
+	mux.HandleFunc("/livez", h.HandleLive)
+	mux.HandleFunc("/readyz", h.HandleReady)
+	mux.HandleFunc("/health", h.HandleReady)
 	// A separate credential is required; client credentials grant no stats access.
 	mux.Handle("/admin/stats", statsHandler(os.Getenv("WS_EXAMPLE_ADMIN_TOKEN"), func() any {
 		stats := manager.GetStats()
 		delete(stats, "shardStats")
-		return map[string]any{"manager": stats, "gateway": gateway.Stats(), "router": router.Stats()}
+		runtime.GC() // measure live heap, not allocation between GC cycles; admin-only, soak diagnostics
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		return map[string]any{"manager": stats, "gateway": gateway.Stats(), "router": router.Stats(),
+			"process": map[string]any{"goroutines": runtime.NumGoroutine(), "heapAllocBytes": mem.HeapAlloc, "sysBytes": mem.Sys}}
 	}))
 	server := &http.Server{Addr: o.addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	done := make(chan error, 1)

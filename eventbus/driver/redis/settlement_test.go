@@ -8,7 +8,7 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func pendingDelivery(t *testing.T, backend *redisTransport, rc *goredis.Client, topo transport.Topology) *redisDelivery {
@@ -82,7 +82,7 @@ func TestTransferCapacityFailurePreservesPendingSource(t *testing.T) {
 	}
 }
 
-// DS-40/42/44: destination durability and source ACK are one isolated operation;
+// Destination durability and source ACK are one isolated operation;
 // failed writes retain pending ownership and the guard permits a later retry.
 func TestAtomicTransferFailureAndRetry(t *testing.T) {
 	for _, kind := range []transport.DecisionKind{transport.DecisionRetry, transport.DecisionDeadLetter} {

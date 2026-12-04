@@ -2,9 +2,10 @@ package xerrors_test
 
 import (
 	goErrors "errors"
+	"strings"
 	"testing"
 
-	"github.com/thanhbvha/go-common/xerrors"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 )
 
 func TestNewError(t *testing.T) {
@@ -66,6 +67,32 @@ func TestIsAndAs(t *testing.T) {
 
 	if customErr.Code != "NOT_FOUND" {
 		t.Errorf("expected code NOT_FOUND, got %s", customErr.Code)
+	}
+}
+
+func TestIsMatchesSentinelByCode(t *testing.T) {
+	wrapped := xerrors.Wrap(goErrors.New("no rows"), "NOT_FOUND", "user missing", 404)
+	if !xerrors.Is(wrapped, xerrors.ErrNotFound) {
+		t.Error("expected wrapped NOT_FOUND to match ErrNotFound")
+	}
+	if xerrors.Is(wrapped, xerrors.ErrConflict) {
+		t.Error("different code must not match")
+	}
+}
+
+func TestWrapWithFieldsKeepsCauseFieldsAndStack(t *testing.T) {
+	cause := goErrors.New("no rows")
+	err := xerrors.WrapWithFields(cause, "NOT_FOUND", "user missing", 404, map[string]any{"user_id": "7"})
+
+	if !xerrors.Is(err, cause) || xerrors.GetFields(err)["user_id"] != "7" {
+		t.Fatalf("cause or fields lost: %v %v", err, xerrors.GetFields(err))
+	}
+	frames := err.(*xerrors.CustomError).StackTrace()
+	if len(frames) == 0 || !strings.HasSuffix(frames[0].Function, "TestWrapWithFieldsKeepsCauseFieldsAndStack") {
+		t.Fatalf("stack should start at the caller, got %+v", frames)
+	}
+	if xerrors.WrapWithFields(nil, "X", "x", 500, nil) != nil {
+		t.Error("wrapping nil must return nil")
 	}
 }
 

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goccy/go-json"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"encoding/json"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -44,6 +44,7 @@ type kafkaDLQRecord struct {
 	Message         transport.Message `json:"message"`
 	Reason          string            `json:"reason"`
 	LastError       string            `json:"error"`
+	Detail          string            `json:"detail,omitempty"`
 	Attempts        int               `json:"attempts"`
 	FailedAt        int64             `json:"failed_at"`
 	SourceTopic     string            `json:"source_topic"`
@@ -66,6 +67,7 @@ func (d *kafkaDelivery) deadLetterRecord(msg transport.Message, decision transpo
 		Attempts: decision.Attempts, FailedAt: failedAt.UnixMilli(),
 	}
 	record.Reason, record.LastError = transport.NormalizeDecisionMetadata(decision)
+	record.Detail = transport.SanitizeDLQDetail(decision.Detail)
 	if d.record != nil {
 		record.SourceTopic = d.record.Topic
 		record.SourcePartition = d.record.Partition
@@ -694,7 +696,7 @@ func decodeKafkaDLQRecord(raw *kgo.Record) (transport.DeadLetter, error) {
 	}
 	return transport.DeadLetter{
 		ID: kafkaDLQID(raw.Partition, raw.Offset), Message: record.Message,
-		Reason: record.Reason, LastError: record.LastError, Attempts: record.Attempts,
+		Reason: record.Reason, LastError: record.LastError, Detail: transport.SanitizeDLQDetail(record.Detail), Attempts: record.Attempts,
 		FailedAt: time.UnixMilli(record.FailedAt), Source: record.SourceTopic,
 		SourceGroup: record.SourceGroup, SourcePosition: kafkaDLQID(record.SourcePartition, record.SourceOffset),
 	}, nil

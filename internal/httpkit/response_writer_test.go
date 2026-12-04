@@ -30,6 +30,19 @@ func TestResponseWriterRecordsResponse(t *testing.T) {
 	}
 }
 
+func TestResponseWriterInformationalStatusIsNotFinal(t *testing.T) {
+	w := NewResponseWriter(httptest.NewRecorder())
+
+	w.WriteHeader(http.StatusEarlyHints)
+	if w.Committed() {
+		t.Fatal("103 must not commit the response")
+	}
+	w.WriteHeader(http.StatusNotFound)
+	if w.StatusCode() != http.StatusNotFound || !w.Committed() {
+		t.Fatalf("final status lost: %d", w.StatusCode())
+	}
+}
+
 func TestResponseWriterReadFrom(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	w := NewResponseWriter(recorder)

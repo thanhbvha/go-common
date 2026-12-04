@@ -11,8 +11,8 @@ The `kafka` module provides a robust, high-performance Apache Kafka client built
   - `Logger`: Uses the `go-common/logger` interface for unified logging.
 - `kafka.Client`: The primary client wrapper managing producers, consumers, and admin operations.
 
-## 🚨 Best Practices for AI/Developers
+## Best Practices
 - **Client Initialization**: Always initialize the logger (`logger.SetDefault`) **before** calling `kafka.MustConnect(ctx, config)`.
-- **Graceful Shutdown (CRITICAL)**: Intercept OS signals (SIGINT, SIGTERM) and wait on the context (`<-ctx.Done()`). Always `defer client.Close()` to ensure in-flight messages are flushed and consumer group offsets are committed.
-- **Consumer Behavior**: `Subscribe` and `SubscribeBatch` add topics to the same underlying `franz-go` client. Do not run independent subscription loops on one `kafka.Client`, because each `PollFetches` call may receive records from any topic registered on that client. Use a dedicated client per raw consumer, or use the [`eventbus` Kafka driver](../../eventbus/README.md#kafka) for durable task processing with managed retries and dead-letter handling.
-- **Producing**: Use `ProduceJSON` for easy serialization or `Produce` for raw byte arrays. Both are asynchronous and thread-safe.
+- **Graceful Shutdown**: Intercept OS signals (SIGINT, SIGTERM) and wait on the context (`<-ctx.Done()`). Call `client.Flush(ctx)` before `client.Close()` when publication must be confirmed; `Close` is terminal and cancels active subscriptions. Join subscription goroutines before closing their handler dependencies.
+- **Consumer Behavior**: Each `Subscribe`/`SubscribeBatch` call owns its own consumer and commits only successfully handled records. Delivery is at least once, so handlers must be idempotent. Use the [`eventbus` Kafka driver](../../eventbus/README.md) for durable task processing with managed retries and dead-letter handling.
+- **Producing**: `Produce`/`ProduceJSON` wait for the broker acknowledgement; use `ProduceAsync` for fire-and-callback publishing. All are safe for concurrent use.

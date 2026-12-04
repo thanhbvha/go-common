@@ -20,7 +20,7 @@ func (s *stubRevocationChecker) IsRevoked(ctx context.Context, _ string) (bool, 
 
 func TestManagerRevocationPolicy(t *testing.T) {
 	checker := &stubRevocationChecker{}
-	manager, err := NewManagerWithOptions(ManagerOptions{
+	manager, err := NewManagerWithOptions(ManagerOptions{AllowUnboundTokens: true,
 		SecretKey:  "jwt-secret-key-that-is-at-least-32-bytes",
 		Revocation: checker,
 	})
@@ -46,5 +46,19 @@ func TestManagerRevocationPolicy(t *testing.T) {
 	checker.err = errors.New("redis unavailable")
 	if _, err := manager.ValidateTokenContext(ctx, token); err == nil {
 		t.Fatal("expected fail-closed revocation error")
+	}
+}
+
+func TestRevocationBackendErrorClassification(t *testing.T) {
+	cause := errors.New("redis unavailable")
+	checker := &stubRevocationChecker{err: cause}
+	if err := checkRevocation(context.Background(), checker, "jti"); !errors.Is(err, ErrAuthBackendUnavailable) || !errors.Is(err, cause) {
+		t.Fatalf("classification lost: %v", err)
+	}
+	for _, credentialError := range []error{ErrInvalidToken, ErrExpiredToken, ErrTokenRevoked, ErrInvalidRefreshToken} {
+		checker.err = credentialError
+		if err := checkRevocation(context.Background(), checker, "jti"); errors.Is(err, ErrAuthBackendUnavailable) || !errors.Is(err, credentialError) {
+			t.Fatalf("credential error reclassified: %v", err)
+		}
 	}
 }

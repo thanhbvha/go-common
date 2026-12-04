@@ -7,7 +7,6 @@ package crypt
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 )
 
 // GenerateRandomBytes generates cryptographically secure random bytes of given length.
@@ -16,10 +15,7 @@ func GenerateRandomBytes(length int) ([]byte, error) {
 		return nil, ErrInvalidLength
 	}
 	b := make([]byte, length)
-	_, err := rand.Read(b)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate random bytes: %w", err)
-	}
+	_, _ = rand.Read(b) // since Go 1.24 it never returns an error; failure crashes the process
 	return b, nil
 }
 

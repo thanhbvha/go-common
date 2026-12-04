@@ -36,9 +36,7 @@ type passwordHash struct {
 // parameters. Each result contains a new cryptographically random salt.
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, passwordSaltLength)
-	if _, err := rand.Read(salt); err != nil {
-		return "", fmt.Errorf("crypt: generate password salt: %w", err)
-	}
+	_, _ = rand.Read(salt) // since Go 1.24 it never returns an error; failure crashes the process
 
 	hash := argon2.IDKey([]byte(password), salt, passwordIterations, passwordMemory, passwordParallelism, passwordKeyLength)
 	return fmt.Sprintf(

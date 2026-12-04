@@ -2,14 +2,14 @@ package core
 
 import (
 	"context"
-	stdjson "encoding/json"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
+	"unicode/utf8"
 
-	"github.com/goccy/go-json"
-	"github.com/thanhbvha/go-common/websocket/pool"
-	"github.com/thanhbvha/go-common/websocket/routing"
+	"github.com/thanhbvha/go-common/v2/websocket/pool"
+	"github.com/thanhbvha/go-common/v2/websocket/routing"
 )
 
 // IncomingMessage represents the envelope for incoming payloads from a client.
@@ -117,20 +117,22 @@ type EventMessage struct {
 
 // HandleEvent parses and submits an event to the bounded per-manager executor.
 func HandleEvent(ev *EventMessage) {
-	if ev == nil || ev.Conn == nil {
+	if ev == nil || ev.Conn == nil || ev.Conn.draining.Load() {
 		return
 	}
 
 	var inc IncomingMessage
 	observer := ev.Conn.shard.observer()
-	if !stdjson.Valid(ev.Raw) {
+	if !utf8.Valid(ev.Raw) || !json.Valid(ev.Raw) {
 		observer.EventMalformed()
 		ev.Conn.malformedMessages.Add(1)
+		ev.Conn.violation("malformed")
 		return
 	}
 	if err := json.Unmarshal(ev.Raw, &inc); err != nil || inc.Type == "" {
 		observer.EventMalformed()
 		ev.Conn.malformedMessages.Add(1)
+		ev.Conn.violation("malformed")
 		return
 	}
 
@@ -143,17 +145,20 @@ func HandleEvent(ev *EventMessage) {
 	if registration.maxPayloadBytes > 0 && len(inc.Data) > registration.maxPayloadBytes {
 		observer.EventMalformed()
 		ev.Conn.malformedMessages.Add(1)
+		ev.Conn.violation("payload_too_large")
 		return
 	}
 	if registration.validate != nil && registration.validate(inc.Data) != nil {
 		observer.EventMalformed()
 		ev.Conn.malformedMessages.Add(1)
+		ev.Conn.violation("invalid_payload")
 		return
 	}
 	if err := ev.Conn.shard.authorizer().CanPublish(ev.Conn.ctx, ev.Conn.identity, inc.Type); err != nil {
 		observer.EventDropped()
 		return
 	}
+	ev.Conn.consecutiveViolations.Store(0) // a fully valid event ends the streak
 	if !ev.Conn.tryAcquireHandler() {
 		observer.EventDropped()
 		return
@@ -191,7 +196,7 @@ func HandleEvent(ev *EventMessage) {
 				panic(recovered)
 			}
 		}()
-		handlerErr = ev.Conn.shard.handlerSupervisor.Run(ctx, func(handlerCtx context.Context) error {
+		handlerErr = ev.Conn.shard.handlerSupervisor.RunScoped(ctx, ev.Conn.handlerScope, func(handlerCtx context.Context) error {
 			if registration.dispatch == Business {
 				publisher := ev.Conn.config.CommandPublisher
 				if publisher == nil {

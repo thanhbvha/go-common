@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func TestBug_C6_DelayUnder1Second(t *testing.T) {
+func TestDelayUnderOneSecond(t *testing.T) {
 	now := time.Now()
 	clock := &mockClock{now: now}
 	codec := NewCodec(clock)
@@ -18,13 +18,13 @@ func TestBug_C6_DelayUnder1Second(t *testing.T) {
 
 	expectedRunAt := now.Add(delay).UnixMilli()
 	if env.RunAt != expectedRunAt {
-		t.Fatalf("Bug C6 NOT fixed! Expected run_at %d, got %d", expectedRunAt, env.RunAt)
+		t.Fatalf("sub-second delay lost: expected run_at %d, got %d", expectedRunAt, env.RunAt)
 	}
 
-	t.Logf("Bug C6 fixed: Sub-second delay preserved. run_at=%d, expected=%d", env.RunAt, expectedRunAt)
+	t.Logf("sub-second delay preserved: run_at=%d, expected=%d", env.RunAt, expectedRunAt)
 }
 
-func TestBug_C7_RetryPolicy(t *testing.T) {
+func TestExponentialBackoffSchedule(t *testing.T) {
 	policy := ExponentialBackoff{
 		Initial: 1 * time.Second,
 		Max:     1 * time.Hour,
@@ -46,10 +46,10 @@ func TestBug_C7_RetryPolicy(t *testing.T) {
 	for _, tc := range tests {
 		delay := policy.NextBackoff(tc.attempt)
 		if delay != tc.expected {
-			t.Fatalf("Bug C7 NOT fixed! Attempt %d: expected %v, got %v", tc.attempt, tc.expected, delay)
+			t.Fatalf("attempt %d: expected backoff %v, got %v", tc.attempt, tc.expected, delay)
 		}
 	}
-	t.Logf("Bug C7 fixed: Backoff is calculated correctly and consistently.")
+	t.Logf("backoff is calculated correctly and consistently")
 }
 
 type mockClock struct {

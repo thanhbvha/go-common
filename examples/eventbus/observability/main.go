@@ -8,9 +8,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/examples/eventbus/internal/demo"
-	commontelemetry "github.com/thanhbvha/go-common/telemetry"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	obsotel "github.com/thanhbvha/go-common/v2/eventbus/obs/otel"
+	"github.com/thanhbvha/go-common/v2/examples/eventbus/internal/demo"
+	commontelemetry "github.com/thanhbvha/go-common/v2/telemetry"
 )
 
 func main() {
@@ -38,7 +39,7 @@ func run(ctx context.Context, args []string) (returnErr error) {
 	telCfg := commontelemetry.DefaultConfig("eventbus-example")
 	telCfg.Endpoint = *otelEndpoint
 	telCfg.ExportInterval = 2 * time.Second
-	tel, err := commontelemetry.Init(ctx, telCfg)
+	tel, err := commontelemetry.New(ctx, telCfg)
 	if err != nil {
 		return fmt.Errorf("initialize OpenTelemetry: %w", err)
 	}
@@ -48,7 +49,10 @@ func run(ctx context.Context, args []string) (returnErr error) {
 		returnErr = errors.Join(returnErr, tel.Shutdown(shutdownCtx))
 	}()
 
-	metrics, err := demo.NewOTelMetrics()
+	if err := tel.InstallGlobal(); err != nil {
+		return err
+	}
+	metrics, err := obsotel.NewMetrics(nil)
 	if err != nil {
 		return fmt.Errorf("create EventBus metrics: %w", err)
 	}
@@ -61,10 +65,17 @@ func run(ctx context.Context, args []string) (returnErr error) {
 	var bus eventbus.Bus
 	defer func() { returnErr = errors.Join(returnErr, demo.CloseAll(bus, rt)) }()
 
-	bus, err = demo.NewBus(cfg, rt, logger, metrics, demo.NewOTelTracer())
+	bus, err = demo.NewBus(cfg, rt, logger, metrics, obsotel.NewTracer(nil))
 	if err != nil {
 		return err
 	}
+	// Export consumer state and abandoned handlers; unregister before the
+	// deferred close above (defers run last-in first-out).
+	reg, err := metrics.RegisterBus(bus)
+	if err != nil {
+		return fmt.Errorf("register consumer metrics: %w", err)
+	}
+	defer func() { returnErr = errors.Join(returnErr, reg.Unregister()) }()
 	topologyOptions := append(demo.TopologyOptions(cfg.Driver),
 		eventbus.WithRateLimit(25, 5),
 		eventbus.WithOrderingKeyConcurrency(1),

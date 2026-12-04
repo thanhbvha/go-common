@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 const maxDLQAdminBatch = 1000
@@ -305,6 +305,17 @@ func decodeDeadLetter(record goredis.XMessage) (transport.DeadLetter, error) {
 		return transport.DeadLetter{}, err
 	}
 
+	// detail is optional: records written without Config.DLQErrorDetail, or by an
+	// older writer, have no such field.
+	detail := ""
+	if _, present := record.Values["detail"]; present {
+		var err error
+		if detail, err = requiredDLQString(record, "detail"); err != nil {
+			return transport.DeadLetter{}, err
+		}
+		detail = transport.SanitizeDLQDetail(detail)
+	}
+
 	message := transport.Message{Payload: []byte(payload)}
 	var envelope struct {
 		ID             string            `json:"id"`
@@ -328,6 +339,7 @@ func decodeDeadLetter(record goredis.XMessage) (transport.DeadLetter, error) {
 		Message:        message,
 		Reason:         reason,
 		LastError:      lastError,
+		Detail:         detail,
 		Attempts:       attempts,
 		FailedAt:       time.UnixMilli(failedMillis),
 		Source:         source,

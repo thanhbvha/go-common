@@ -8,7 +8,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type panicLogger struct {
@@ -28,9 +28,9 @@ func (l *panicLogger) ErrorAsync(msg string, args ...any) {
 
 type unformattablePanic struct{}
 
-func (unformattablePanic) Error() string { panic("must not format panic value") }
+func (*unformattablePanic) Error() string { panic("must not format panic value") }
 
-// DS-35/20/24: panics use normal retry and final-attempt DLQ classification,
+// Panics use normal retry and final-attempt DLQ classification,
 // regardless of their value. Diagnostic stacks never enter broker metadata.
 func TestPanicRecoveryDefaultsAndAttemptBounds(t *testing.T) {
 	for _, value := range []struct {
@@ -40,7 +40,7 @@ func TestPanicRecoveryDefaultsAndAttemptBounds(t *testing.T) {
 		{"string", strings.Repeat("synthetic-sensitive-value", 10000)},
 		{"error", errors.New("synthetic-sensitive-value")},
 		{"nil", nil},
-		{"unformattable", unformattablePanic{}},
+		{"unformattable", &unformattablePanic{}},
 		{"permanent_error_value", MarkPermanent(errors.New("synthetic-sensitive-value"))},
 	} {
 		for _, max := range []int{1, 2} {
@@ -89,7 +89,7 @@ func TestPanicRecoveryDefaultsAndAttemptBounds(t *testing.T) {
 	}
 }
 
-// DS-35/74: recovery must keep the fixed worker alive, for tasks and event
+// Recovery must keep the fixed worker alive, for tasks and event
 // subscribers alike, and allow graceful shutdown after a middleware panic.
 func TestPanicRecoveryKeepsWorkerAlive(t *testing.T) {
 	for _, kind := range []TopologyKind{TaskTopology, EventTopology} {

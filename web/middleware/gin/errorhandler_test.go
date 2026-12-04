@@ -11,6 +11,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestErrorHandlerKeepsWrittenResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server := gin.New()
+	server.Use(ErrorHandler())
+	server.GET("/error", func(c *gin.Context) {
+		_ = c.AbortWithError(http.StatusBadRequest, errors.New("bad input"))
+	})
+
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/error", nil))
+
+	if recorder.Code != http.StatusBadRequest || recorder.Body.Len() != 0 {
+		t.Fatalf("status = %d, body = %q", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestErrorHandlerMasksUnknownError(t *testing.T) {
 	const secret = "database password is secret"
 	gin.SetMode(gin.TestMode)

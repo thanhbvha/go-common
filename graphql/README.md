@@ -43,7 +43,7 @@ counts alone do not bound result sizes. Paginate lists and reject oversized page
 
 JSON POST and OPTIONS are enabled. GET is opt-in and only supports queries.
 WebSocket, SSE, subscription operations, multipart uploads and APQ registration
-are not supported. This is a breaking change from the old example defaults.
+are not supported.
 Introspection is opt-in. Register `PlaygroundHandler` only in a deliberate
 development configuration; the core never installs a Playground route.
 
@@ -76,11 +76,13 @@ and loaders. `LoadAll` enqueues before waiting and does not launch a goroutine
 per key. Its output allocation is proportional to the caller's input length.
 
 Batch functions return a map keyed by the requested IDs. Results/errors preserve
-input ordering, including duplicates. Missing keys return `ErrNotFound`.
+input ordering, including duplicates. Missing keys return `ErrNotFound`
+(`xerrors.ErrNotFound`, public `NOT_FOUND` 404; match it with `errors.Is`).
 Values, missing keys and backend errors are memoized for the request.
 Use `Clear(key)`, `ClearAll()` or `Clear(key)` followed by `Prime(key, value)`
 after successful mutations. Clear does not reset the lifetime key budget; primed
-keys consume that budget too. Exceeding it returns `ErrLoaderLimit`.
+keys consume that budget too. Exceeding it returns `ErrLoaderLimit` (public
+`LOADER_LIMIT_EXCEEDED`, 422).
 
 Create loaders once per request, after authentication, through `RequestSetup`.
 Never share them across users/tenants/requests. The backend always receives the
@@ -96,7 +98,10 @@ The wrapper recovers before the dependency's default panic formatter.
 ## Error and telemetry contract
 
 Responses expose only message, path, locations, `extensions.code` and
-`extensions.http_status`. Internal errors and all xerrors 5xx are masked.
+`extensions.http_status`. Internal errors and all xerrors 5xx are masked; each
+one is logged once with only its Go type, xerrors code and trace ID, never its
+text. A request body not fully received within `RequestTimeout` gets 408 and
+frees its concurrency slot, even without a server `ReadTimeout`.
 An xerrors 4xx message is explicitly public: do not put credentials, PII, causes,
 or backend details in it. Arbitrary resolver gqlerror messages/extensions are
 not trusted. Parse/variable-validation errors use fixed messages without input
@@ -143,23 +148,25 @@ protected := nethttpauth.Middleware(manager)(
 mux.Handle("/query", protected)
 ```
 
-The repository rate-limit middleware fails open on backend errors; choose an
-appropriate deployment policy for protected workloads. Configure explicit
+Rate-limit middleware requires an explicit backend-failure policy. Protected
+GraphQL endpoints should normally use `ratelimit.FailClosed`, which returns 503
+when the quota backend is unavailable; use `FailOpen` only for an intentional,
+documented availability tradeoff. Configure explicit
 CORS allowlists and CSRF protection if credentials are cookie-based. Do not
 trust request-supplied user/tenant IDs or untrusted forwarding headers.
 
-## Migration
+## Usage notes
 
-- Handle the error from NewServer; its result is now `*graphql.Server`, not
-  `*handler.Server`. Mutable gqlgen transport setters are intentionally unavailable.
-- Replace `ConfigDL` with `LoaderConfig`, pass the request context to
-  NewDataLoader, and handle its constructor error.
-- Move loader construction into RequestSetup and store a typed container
-  in application-owned context keys. The example uses Users and PostsByAuthor.
-- Handle ErrNotFound explicitly where a nullable field should return nil instead.
-- Opt into GET/introspection deliberately; migrate subscription/upload/APQ users
-  separately before deploying this HTTP-only release.
-- The example defaults to no Playground; use `-development` locally.
+- `NewServer` returns an error and a `*graphql.Server`, not a `*handler.Server`.
+  Mutable gqlgen transport setters are intentionally unavailable.
+- Configure a loader with `LoaderConfig`, pass the request context to
+  `NewDataLoader`, and handle its constructor error.
+- Build loaders in `RequestSetup` and store a typed container under
+  application-owned context keys. The example uses `Users` and `PostsByAuthor`.
+- Handle `ErrNotFound` explicitly where a nullable field should return nil instead.
+- GET and introspection are opt-in. This is an HTTP-only server: subscriptions,
+  uploads and APQ are not provided.
+- The example serves no Playground by default; use `-development` locally.
 
 ## Verification and benchmarks
 

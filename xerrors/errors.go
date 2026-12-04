@@ -54,6 +54,13 @@ func (e *CustomError) Unwrap() error {
 	return e.Cause
 }
 
+// Is makes errors.Is match any *CustomError with the same Code, so
+// errors.Is(Wrap(err, "NOT_FOUND", ...), ErrNotFound) is true.
+func (e *CustomError) Is(target error) bool {
+	t, ok := target.(*CustomError)
+	return ok && e != nil && t != nil && e.Code == t.Code
+}
+
 // StackTrace returns the captured call stack frames, filtering out runtime internals.
 func (e *CustomError) StackTrace() []Frame {
 	if len(e.stack) == 0 {
@@ -64,7 +71,7 @@ func (e *CustomError) StackTrace() []Frame {
 	for {
 		f, more := frames.Next()
 		// Filter out standard Go runtime and xerrors internals
-		if !strings.Contains(f.File, "runtime/") && !strings.HasSuffix(f.File, "/xerrors/errors.go") && !strings.HasSuffix(f.File, "\\xerrors\\errors.go") {
+		if !strings.HasPrefix(f.Function, "runtime.") {
 			result = append(result, Frame{Function: f.Function, File: f.File, Line: f.Line})
 		}
 		if !more {
@@ -121,6 +128,21 @@ func Wrap(err error, code, message string, httpStatus int) error {
 	}
 }
 
+// WrapWithFields is Wrap with structured context fields.
+func WrapWithFields(err error, code, message string, httpStatus int, fields map[string]any) error {
+	if err == nil {
+		return nil
+	}
+	return &CustomError{
+		Code:       code,
+		Message:    message,
+		HTTPStatus: httpStatus,
+		Cause:      err,
+		Fields:     fields,
+		stack:      captureStack(1),
+	}
+}
+
 // StackTraceString formats the stack trace as a human-readable multi-line string.
 // Returns "" if no stack is captured.
 func StackTraceString(err error) string {
@@ -156,7 +178,7 @@ func HTTPStatusCode(err error) int {
 		return 200 // OK
 	}
 	var customErr *CustomError
-	if errors.As(err, &customErr) {
+	if errors.As(err, &customErr) && customErr != nil && customErr.HTTPStatus >= 400 && customErr.HTTPStatus <= 599 {
 		return customErr.HTTPStatus
 	}
 	return 500

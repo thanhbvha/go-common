@@ -6,10 +6,13 @@ import (
 
 // UserInfo represents the standard user information embedded in a token.
 type UserInfo struct {
-	ID       string                 `json:"id"`
-	Role     string                 `json:"role,omitempty"`
-	Email    string                 `json:"email,omitempty"`
-	Metadata map[string]interface{} `json:"metadata,omitempty"`
+	ID string `json:"id"`
+	// SessionID binds the access token to a RedisSessionStore session so that
+	// revoking the session also rejects the token. Used with RevocationBySession.
+	SessionID string                 `json:"sid,omitempty"`
+	Role      string                 `json:"role,omitempty"`
+	Email     string                 `json:"email,omitempty"`
+	Metadata  map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // CustomClaims represents standard JWT claims plus our custom UserInfo payload.

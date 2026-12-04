@@ -1,6 +1,7 @@
 package eventbus
 
 import (
+	"errors"
 	"math/rand/v2"
 	"time"
 )
@@ -12,6 +13,8 @@ type RetryPolicy interface {
 	NextBackoff(attempt int) time.Duration
 }
 
+// A RetryPolicy may also implement `Validate() error`; Config.Validate calls it.
+
 // ConstantBackoff retries with a fixed delay.
 type ConstantBackoff struct {
 	Delay time.Duration
@@ -19,6 +22,14 @@ type ConstantBackoff struct {
 
 func (c ConstantBackoff) NextBackoff(attempt int) time.Duration {
 	return c.Delay
+}
+
+// Validate rejects a negative delay.
+func (c ConstantBackoff) Validate() error {
+	if c.Delay < 0 {
+		return errors.New("constant backoff delay must not be negative")
+	}
+	return nil
 }
 
 // ExponentialBackoff retries with exponentially increasing delays.
@@ -37,6 +48,21 @@ func DefaultExponentialBackoff() ExponentialBackoff {
 		Factor:  2.0,
 		Jitter:  true,
 	}
+}
+
+// Validate rejects a policy that would retry instantly, shrink, or never grow:
+// Initial must be positive, Max at least Initial, and Factor at least 1
+// (NaN fails the comparison).
+func (e ExponentialBackoff) Validate() error {
+	switch {
+	case e.Initial <= 0:
+		return errors.New("exponential backoff initial must be positive")
+	case e.Max < e.Initial:
+		return errors.New("exponential backoff max must not be less than initial")
+	case !(e.Factor >= 1):
+		return errors.New("exponential backoff factor must be at least 1")
+	}
+	return nil
 }
 
 func (e ExponentialBackoff) NextBackoff(attempt int) time.Duration {
@@ -60,10 +86,10 @@ func (e ExponentialBackoff) NextBackoff(attempt int) time.Duration {
 		jitter := rand.Float64() * jitterMax
 		res += time.Duration(jitter)
 	}
-	
+
 	if res > e.Max {
 		res = e.Max
 	}
-	
+
 	return res
 }

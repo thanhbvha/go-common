@@ -14,13 +14,19 @@ var (
 
 // KeyMaterial is a versioned cryptographic key. IDs are written to token
 // headers/claims and must remain bound to the same bytes for their lifetime.
+// Algorithm is "" or HS256 for a raw HMAC secret, otherwise RS256, ES256 or
+// EdDSA with Value holding the PEM key (a private key to sign, a public key to
+// only verify).
 type KeyMaterial struct {
-	ID    string
-	Value []byte
+	ID        string
+	Value     []byte
+	Algorithm string
 }
 
 // KeyProvider supplies the active key for issuance and resolves historical
-// keys during validation. Implementations must be safe for concurrent use.
+// keys during validation. Implementations must be safe for concurrent use and
+// are called on every request, so they must not do slow I/O per call; see
+// ReloadableKeyProvider. Returned byte slices are shared and read-only.
 type KeyProvider interface {
 	CurrentKey(ctx context.Context) (KeyMaterial, error)
 	Key(ctx context.Context, keyID string) ([]byte, error)
@@ -28,24 +34,15 @@ type KeyProvider interface {
 
 // StaticKeyProvider is an in-memory, immutable keyring.
 type StaticKeyProvider struct {
-	activeID string
-	legacyID string
-	keys     map[string][]byte
+	activeID  string
+	activeAlg string
+	keys      map[string][]byte
 }
 
-// NewStaticKeyProvider creates an immutable keyring. When there is exactly one
-// key, validation of legacy tokens without kid falls back to that key.
+// NewStaticKeyProvider creates an immutable keyring. Tokens must carry kid.
+// PEM-encoded values are treated as asymmetric keys and the active key's
+// algorithm is inferred from its type.
 func NewStaticKeyProvider(activeID string, keys map[string][]byte) (*StaticKeyProvider, error) {
-	legacyID := ""
-	if len(keys) == 1 {
-		legacyID = activeID
-	}
-	return NewStaticKeyProviderWithLegacy(activeID, legacyID, keys)
-}
-
-// NewStaticKeyProviderWithLegacy configures the key used for tokens created
-// before kid was introduced. Pass an empty legacyID to reject such tokens.
-func NewStaticKeyProviderWithLegacy(activeID, legacyID string, keys map[string][]byte) (*StaticKeyProvider, error) {
 	if strings.TrimSpace(activeID) == "" {
 		return nil, ErrInvalidKeyID
 	}
@@ -57,17 +54,17 @@ func NewStaticKeyProviderWithLegacy(activeID, legacyID string, keys map[string][
 		if strings.TrimSpace(id) == "" || len(key) == 0 {
 			return nil, ErrInvalidKey
 		}
+		if _, err := inferAlgorithm(key); err != nil {
+			return nil, fmt.Errorf("%w: key %q", err, id)
+		}
 		copied[id] = append([]byte(nil), key...)
 	}
-	if _, ok := copied[activeID]; !ok {
+	active, ok := copied[activeID]
+	if !ok {
 		return nil, fmt.Errorf("%w: active key %q", ErrKeyNotFound, activeID)
 	}
-	if legacyID != "" {
-		if _, ok := copied[legacyID]; !ok {
-			return nil, fmt.Errorf("%w: legacy key %q", ErrKeyNotFound, legacyID)
-		}
-	}
-	return &StaticKeyProvider{activeID: activeID, legacyID: legacyID, keys: copied}, nil
+	alg, _ := inferAlgorithm(active)
+	return &StaticKeyProvider{activeID: activeID, activeAlg: alg, keys: copied}, nil
 }
 
 func (p *StaticKeyProvider) CurrentKey(context.Context) (KeyMaterial, error) {
@@ -75,18 +72,18 @@ func (p *StaticKeyProvider) CurrentKey(context.Context) (KeyMaterial, error) {
 	if !ok {
 		return KeyMaterial{}, ErrKeyNotFound
 	}
-	return KeyMaterial{ID: p.activeID, Value: append([]byte(nil), key...)}, nil
+	return KeyMaterial{ID: p.activeID, Value: key, Algorithm: p.activeAlg}, nil
 }
 
 func (p *StaticKeyProvider) Key(_ context.Context, keyID string) ([]byte, error) {
-	if keyID == "" {
-		keyID = p.legacyID
+	if strings.TrimSpace(keyID) == "" {
+		return nil, ErrInvalidKeyID
 	}
 	key, ok := p.keys[keyID]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrKeyNotFound, keyID)
 	}
-	return append([]byte(nil), key...), nil
+	return key, nil
 }
 
 func singleKeyProvider(value string) (KeyProvider, error) {
@@ -94,7 +91,7 @@ func singleKeyProvider(value string) (KeyProvider, error) {
 }
 
 func currentKey(ctx context.Context, provider KeyProvider, exactSize bool) (KeyMaterial, error) {
-	if provider == nil {
+	if isNilValue(provider) {
 		return KeyMaterial{}, ErrInvalidKey
 	}
 	key, err := provider.CurrentKey(ctx)
@@ -108,7 +105,10 @@ func currentKey(ctx context.Context, provider KeyProvider, exactSize bool) (KeyM
 }
 
 func resolveKey(ctx context.Context, provider KeyProvider, keyID string, exactSize bool) ([]byte, error) {
-	if provider == nil {
+	if strings.TrimSpace(keyID) == "" {
+		return nil, ErrInvalidKeyID
+	}
+	if isNilValue(provider) {
 		return nil, ErrInvalidKey
 	}
 	key, err := provider.Key(ctx, keyID)

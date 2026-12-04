@@ -7,9 +7,10 @@ import (
 	"io"
 	"time"
 
-	pb "github.com/thanhbvha/go-common/examples/grpc/proto"
-	common "github.com/thanhbvha/go-common/grpc"
-	"github.com/thanhbvha/go-common/logger"
+	pb "github.com/thanhbvha/go-common/v2/examples/grpc/proto"
+	common "github.com/thanhbvha/go-common/v2/grpc"
+	"github.com/thanhbvha/go-common/v2/logger"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -33,6 +34,8 @@ func newClient(o ClientOptions, token string, extra ...grpc.DialOption) (*grpc.C
 	return common.NewClient(common.ClientConfig{
 		Target: o.Target, Credentials: creds, Insecure: o.Insecure,
 		EnableTelemetry: o.OTLPEndpoint != "", UnaryTimeout: o.Timeout,
+		// The "mapped" scenario shows errors as xerrors.CustomError; others keep plain statuses.
+		MapErrors: o.Scenario == "mapped",
 	}, append(opts, extra...)...)
 }
 
@@ -114,6 +117,21 @@ func runScenario(ctx context.Context, conn *grpc.ClientConn, o ClientOptions) er
 			_, err = stream.Recv()
 		}
 		return expectCode("stream validation", err, codes.InvalidArgument)
+	case "mapped":
+		// The server sends xerrors code DEMO_INVALID (HTTP 400) as ErrorInfo; with
+		// ClientConfig.MapErrors it returns as a CustomError, and status.Code still works.
+		_, err := client.EchoError(ctx, &pb.EchoRequest{Message: "demo"})
+		var custom *xerrors.CustomError
+		if !errors.As(err, &custom) || custom.Code != "DEMO_INVALID" || custom.HTTPStatus != 400 || status.Code(err) != codes.InvalidArgument {
+			return fmt.Errorf("mapped error: unexpected result %s (check server -demo-errors)", status.Code(err))
+		}
+		logger.Info("Mapped error verified", "code", custom.Code, "http_status", custom.HTTPStatus, "grpc_code", status.Code(err).String())
+		// An error that is not a business error still arrives as a mapped, generic Internal.
+		_, err = client.EchoPanic(ctx, &pb.EchoRequest{Message: "demo"})
+		if !errors.As(err, &custom) || custom.HTTPStatus != 500 || status.Code(err) != codes.Internal {
+			return fmt.Errorf("mapped panic: unexpected result %s", status.Code(err))
+		}
+		logger.Info("Mapped panic verified", "code", custom.Code, "http_status", custom.HTTPStatus)
 	case "deadline":
 		// No per-call deadline here: ClientConfig.UnaryTimeout caps the slow handler.
 		_, err := client.Echo(ctx, &pb.EchoRequest{Message: "slow", DelayMs: 5000})

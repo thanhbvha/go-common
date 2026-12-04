@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/examples/eventbus/internal/demo"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/examples/eventbus/internal/demo"
 )
 
 func main() {
@@ -29,7 +29,7 @@ func run(ctx context.Context, args []string) (returnErr error) {
 	ids := fs.String("ids", "", "comma-separated DeadLetter.ID values for dlq-requeue")
 	cursor := fs.String("cursor", "", "opaque cursor for dlq-list when supported")
 	limit := fs.Int("limit", 20, "maximum DLQ records to list")
-	confirmPurge := fs.Bool("confirm-purge", false, "confirm destructive logical DLQ purge")
+	confirmCount := fs.Int64("confirm-count", -1, "dead-letter count the operator saw (from dlq-count); dlq-purge refuses to run if it differs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -92,10 +92,10 @@ func run(ctx context.Context, args []string) (returnErr error) {
 		fmt.Printf("requeued=%d\n", len(selected))
 		return nil
 	case "dlq-purge":
-		if !*confirmPurge {
-			return fmt.Errorf("dlq-purge requires --confirm-purge")
+		if *confirmCount < 0 {
+			return fmt.Errorf("dlq-purge requires --confirm-count with the current dead-letter count")
 		}
-		if err := bus.PurgeDeadLetters(ctx, ref); err != nil {
+		if err := eventbus.PurgeDeadLettersConfirmedOf(bus, ctx, ref, eventbus.PurgeOptions{ConfirmCount: *confirmCount}); err != nil {
 			return err
 		}
 		fmt.Println("dlq_purged=true")

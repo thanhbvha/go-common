@@ -1,9 +1,12 @@
 package fibermw
 
 import (
+	"errors"
+
 	"github.com/gofiber/fiber/v2"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/web/response"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/web/middleware/internal/recoveryhttp"
+	"github.com/thanhbvha/go-common/v2/web/response"
 )
 
 // ErrorHandler is a custom global error handler for Fiber that automatically
@@ -24,11 +27,13 @@ func ErrorHandler(c *fiber.Ctx, err error) error {
 
 	// Check if it's a Fiber-specific error (like 404 Route Not Found, 405 Method Not Allowed)
 	var payload response.ErrorResponse
-	if e, ok := err.(*fiber.Error); ok {
-		payload = response.NewHTTPError(e.Code, "FIBER_ERROR", e.Message, requestID)
+	var fe *fiber.Error
+	if errors.As(err, &fe) {
+		payload = response.NewHTTPError(fe.Code, "FIBER_ERROR", fe.Message, requestID)
 	} else {
 		payload = response.FromError(err, requestID)
 	}
+	recoveryhttp.LogServerError(c.UserContext(), requestID, payload.Code, err)
 
 	// Send standard JSON response
 	return c.Status(payload.Code).JSON(payload)

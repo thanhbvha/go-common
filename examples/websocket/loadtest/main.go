@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/thanhbvha/go-common/examples/websocket/internal/exampleconfig"
+	"github.com/thanhbvha/go-common/v2/examples/websocket/internal/exampleconfig"
 )
 
 func main() {
@@ -40,6 +40,13 @@ func main() {
 	if err := o.validate(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	if os.Getenv("PERF_RUN") == "1" && os.Getenv("PERF_PHASE_DIR") != "" {
+		if err := runPerformance(o); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)

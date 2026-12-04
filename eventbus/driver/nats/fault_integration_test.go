@@ -13,11 +13,11 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	gonats "github.com/nats-io/nats.go"
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
-// DS-21/22: an unsettled delivery expires at AckWait and returns with broker
+// An unsettled delivery expires at AckWait and returns with broker
 // delivery history incremented. No extra delivery is required to discover it.
 func TestNATSAckWaitExpiryRedeliversWithAttempt(t *testing.T) {
 	s, js := provisioningJetStream(t)
@@ -107,7 +107,7 @@ func TestNATSMaxAckPendingSaturatesAndResumes(t *testing.T) {
 	awaitNATSConsumeStop(t, done)
 }
 
-// DS-60: a server outage is observable, and after the same durable store
+// A server outage is observable, and after the same durable store
 // returns the supervised consumer resumes processing.
 func TestNATSDisconnectReconnectResumesConsumer(t *testing.T) {
 	storeDir := t.TempDir()

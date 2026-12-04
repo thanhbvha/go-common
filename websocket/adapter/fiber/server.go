@@ -7,12 +7,13 @@ package fiber
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
-	"github.com/thanhbvha/go-common/logger"
+	"github.com/thanhbvha/go-common/v2/logger"
 )
 
 const (
@@ -86,34 +87,39 @@ func NewServer(port int, handler *Handler, customConfig ...fiber.Config) *Server
 	}
 }
 
-// SetupRoutes binds only the public upgrade and health routes. Operational
-// routes are intentionally left to the application so it can enforce its own
-// administrator authentication policy.
+// SetupRoutes binds the public upgrade route and the two probe routes.
+// Operational routes (stats, shard management) are intentionally left to the
+// application so it can enforce its own administrator authentication policy.
+//
+// /livez always answers 200 while the process runs. /readyz reports whether the
+// node should receive connections and exposes broker status, so on a public
+// listener prefer mounting it only on an internal one. /health is kept as an
+// alias of /readyz.
 func (s *Server) SetupRoutes() {
 	// WebSocket gateway upgrade endpoint
 	s.app.Get("/ws", s.handler.HandleUpgrade)
 
-	s.app.Get("/health", s.handler.HandleHealthCheck)
+	s.app.Get("/livez", s.handler.HandleLive)
+	s.app.Get("/readyz", s.handler.HandleReady)
+	s.app.Get("/health", s.handler.HandleReady)
 }
 
-// Start launches the Fiber listener loop on a separate goroutine and reports startup health.
+// Start binds the port synchronously, so a busy or forbidden port is returned
+// as an error instead of being guessed from a timer, then serves on a goroutine.
+// Once it returns nil the listener accepts connections.
 func (s *Server) Start() error {
 	logger.InfoAsync("Starting Fiber WebSocket server...", "port", s.port)
-
-	errChan := make(chan error, 1)
+	listener, err := net.Listen("tcp", ":"+strconv.Itoa(s.port))
+	if err != nil {
+		return fmt.Errorf("fiber app failed to start: %w", err)
+	}
 	go func() {
-		if err := s.app.Listen(":" + strconv.Itoa(s.port)); err != nil {
-			errChan <- fmt.Errorf("fiber app failed to start: %w", err)
+		if err := s.app.Listener(listener); err != nil {
+			logger.ErrorAsync("Fiber WebSocket server stopped unexpectedly", "error", err)
 		}
 	}()
-
-	select {
-	case err := <-errChan:
-		return err
-	case <-time.After(500 * time.Millisecond):
-		logger.InfoAsync("WebSocket Fiber server started successfully", "port", s.port)
-		return nil
-	}
+	logger.InfoAsync("WebSocket Fiber server started successfully", "port", s.port)
+	return nil
 }
 
 // Shutdown gracefully stops the underlying Fiber server instance.

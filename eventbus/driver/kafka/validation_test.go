@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func TestValidateTopologyRejectsInvalidKafkaOptions(t *testing.T) {
@@ -17,6 +17,8 @@ func TestValidateTopologyRejectsInvalidKafkaOptions(t *testing.T) {
 	}{
 		{name: "partitions zero", key: "kafka.partitions", value: int32(0)},
 		{name: "partitions wrong type", key: "kafka.partitions", value: 1},
+		{name: "aux partitions zero", key: "kafka.aux_partitions", value: int32(0)},
+		{name: "aux partitions wrong type", key: "kafka.aux_partitions", value: 1},
 		{name: "replication zero", key: "kafka.replication_factor", value: int16(0)},
 		{name: "fetch wait negative", key: "kafka.fetch_max_wait", value: -time.Second},
 		{name: "fetch bytes zero", key: "kafka.fetch_max_bytes", value: int32(0)},

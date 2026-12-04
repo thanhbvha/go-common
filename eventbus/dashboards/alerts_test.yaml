@@ -1,0 +1,128 @@
+# Run: promtool test rules eventbus/dashboards/alerts_test.yaml
+rule_files:
+  - alerts.yaml
+evaluation_interval: 1m
+tests:
+  - name: running consumer is silent, a stuck one pages after 2m
+    interval: 1m
+    input_series:
+      - series: 'eventbus_consumer_state{eventbus_kind="task",eventbus_topology="ok",eventbus_state="running"}'
+        values: '1x10'
+      - series: 'eventbus_consumer_state{eventbus_kind="task",eventbus_topology="stuck",eventbus_state="running"}'
+        values: '0x10'
+      - series: 'eventbus_consumer_state{eventbus_kind="task",eventbus_topology="stuck",eventbus_state="reconnecting"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: EventBusConsumerNotRunning
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: EventBusConsumerNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical, eventbus_kind: task, eventbus_topology: stuck, eventbus_state: running}
+            exp_annotations:
+              summary: "EventBus consumer task stuck  is not running"
+              description: "Not in the running state for 2 minutes (starting, reconnecting or stopped). Check broker connectivity and the consumer logs."
+
+  - name: a deliberately paused event consumer does not page
+    interval: 1m
+    input_series:
+      - series: 'eventbus_consumer_state{eventbus_kind="event",eventbus_topology="e",eventbus_group="g",eventbus_state="running"}'
+        values: '0x10'
+      - series: 'eventbus_consumer_state{eventbus_kind="event",eventbus_topology="e",eventbus_group="g",eventbus_state="paused"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: EventBusConsumerNotRunning
+        exp_alerts: []
+
+  - name: stopped and abandoned alerts fire
+    interval: 1m
+    input_series:
+      - series: 'eventbus_consumer_state{eventbus_kind="task",eventbus_topology="t",eventbus_state="stopped_panic_storm"}'
+        values: '1x10'
+      - series: 'eventbus_consumer_abandoned_handlers{eventbus_kind="task",eventbus_topology="t"}'
+        values: '2x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: EventBusConsumerStopped
+        exp_alerts:
+          - exp_labels: {severity: critical, eventbus_kind: task, eventbus_topology: t, eventbus_state: stopped_panic_storm}
+            exp_annotations:
+              summary: "EventBus consumer t  stopped (stopped_panic_storm)"
+              description: "The consumer will not resume by itself. Fix the cause, then RestartConsumer / ResetDegraded, or restart the process."
+      - eval_time: 3m
+        alertname: EventBusAbandonedHandlers
+        exp_alerts:
+          - exp_labels: {severity: warning, eventbus_kind: task, eventbus_topology: t}
+            exp_annotations:
+              summary: "EventBus handlers abandoned on t "
+              description: "2 handler goroutine(s) did not stop after cancellation. The handler must honour its context."
+
+  - name: dead-letter outcomes alert without stats polling
+    interval: 1m
+    input_series:
+      - series: 'eventbus_delivery_outcome_total{eventbus_kind="task",eventbus_topology="t",eventbus_outcome="exhausted"}'
+        values: '0 0 0 1 1 1 1 1 1 1 1'
+      - series: 'eventbus_delivery_outcome_total{eventbus_kind="task",eventbus_topology="quiet",eventbus_outcome="success"}'
+        values: '0 5 10 15 20 25 30 35 40 45 50'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: EventBusDeadLetters
+        exp_alerts:
+          - exp_labels: {severity: warning, eventbus_kind: task, eventbus_topology: t}
+            exp_annotations:
+              summary: "EventBus dead-lettered messages on t "
+              description: "1 message(s) went to the DLQ in 10 minutes. Inspect with ListDeadLetters before requeueing."
+
+  - name: settlement error ratio pages only above 5 percent
+    interval: 1m
+    input_series:
+      - series: 'eventbus_settlement_duration_seconds_count{eventbus_kind="task",eventbus_topology="bad",eventbus_outcome="error"}'
+        values: '0+10x15'
+      - series: 'eventbus_settlement_duration_seconds_count{eventbus_kind="task",eventbus_topology="bad",eventbus_outcome="success"}'
+        values: '0+90x15'
+      - series: 'eventbus_settlement_duration_seconds_count{eventbus_kind="task",eventbus_topology="fine",eventbus_outcome="error"}'
+        values: '0+1x15'
+      - series: 'eventbus_settlement_duration_seconds_count{eventbus_kind="task",eventbus_topology="fine",eventbus_outcome="success"}'
+        values: '0+99x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: EventBusSettlementErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, eventbus_kind: task, eventbus_topology: bad}
+            exp_annotations:
+              summary: "EventBus settlement errors on bad "
+              description: "More than 5% of ack/retry/DLQ settlements fail, so messages are redelivered and may be processed twice."
+
+  - name: backlog alerts use polled stats
+    interval: 1m
+    input_series:
+      - series: 'eventbus_topology_oldest_age_seconds{eventbus_kind="task",eventbus_topology="slow"}'
+        values: '600x20'
+      - series: 'eventbus_topology_messages{eventbus_kind="task",eventbus_topology="slow",eventbus_state="lag"}'
+        values: '20000x20'
+      - series: 'eventbus_topology_messages{eventbus_kind="task",eventbus_topology="slow",eventbus_state="dlq"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EventBusOldestMessageTooOld
+        exp_alerts:
+          - exp_labels: {severity: warning, eventbus_kind: task, eventbus_topology: slow}
+            exp_annotations:
+              summary: "EventBus oldest message on slow  is 10m 0s old"
+              description: "Consumers are not keeping up, or a consumer is down. The age is only reported by drivers that can measure it."
+      - eval_time: 15m
+        alertname: EventBusLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, eventbus_kind: task, eventbus_topology: slow}
+            exp_annotations:
+              summary: "EventBus lag on slow  is 20000"
+              description: "Pending + in-flight messages exceed 10000 for 10 minutes. Tune the threshold to your throughput."
+      - eval_time: 35m
+        alertname: EventBusDLQGrowing
+        exp_alerts:
+          - exp_labels: {severity: warning, eventbus_kind: task, eventbus_topology: slow, eventbus_state: dlq}
+            exp_annotations:
+              summary: "EventBus DLQ depth keeps growing on slow "
+              description: "DLQ depth rose over the last 30 minutes and is now 30 higher. Needs stats polling."

@@ -12,50 +12,59 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gofiber/fiber/v2"
 	"github.com/labstack/echo/v4"
+	gonats "github.com/nats-io/nats.go"
+	goredis "github.com/redis/go-redis/v9"
 
-	"github.com/thanhbvha/go-common/examples/websocket/internal/exampleconfig"
-	"github.com/thanhbvha/go-common/logger"
-	commonnats "github.com/thanhbvha/go-common/nats"
-	commonredis "github.com/thanhbvha/go-common/redis"
-	echomw "github.com/thanhbvha/go-common/web/middleware/echo"
-	fibermw "github.com/thanhbvha/go-common/web/middleware/fiber"
-	ginmw "github.com/thanhbvha/go-common/web/middleware/gin"
-	nethttpmw "github.com/thanhbvha/go-common/web/middleware/nethttp"
-	wsEcho "github.com/thanhbvha/go-common/websocket/adapter/echo"
-	wsFiber "github.com/thanhbvha/go-common/websocket/adapter/fiber"
-	wsGin "github.com/thanhbvha/go-common/websocket/adapter/gin"
-	wsNetHTTP "github.com/thanhbvha/go-common/websocket/adapter/nethttp"
-	"github.com/thanhbvha/go-common/websocket/core"
-	"github.com/thanhbvha/go-common/websocket/limiter"
-	"github.com/thanhbvha/go-common/websocket/pubsub"
-	natspubsub "github.com/thanhbvha/go-common/websocket/pubsub/nats"
-	redispubsub "github.com/thanhbvha/go-common/websocket/pubsub/redis"
+	"github.com/thanhbvha/go-common/v2/examples/websocket/internal/exampleconfig"
+	"github.com/thanhbvha/go-common/v2/logger"
+	echomw "github.com/thanhbvha/go-common/v2/web/middleware/echo"
+	fibermw "github.com/thanhbvha/go-common/v2/web/middleware/fiber"
+	ginmw "github.com/thanhbvha/go-common/v2/web/middleware/gin"
+	nethttpmw "github.com/thanhbvha/go-common/v2/web/middleware/nethttp"
+	"github.com/thanhbvha/go-common/v2/web/response"
+	wsEcho "github.com/thanhbvha/go-common/v2/websocket/adapter/echo"
+	wsFiber "github.com/thanhbvha/go-common/v2/websocket/adapter/fiber"
+	wsGin "github.com/thanhbvha/go-common/v2/websocket/adapter/gin"
+	wsNetHTTP "github.com/thanhbvha/go-common/v2/websocket/adapter/nethttp"
+	"github.com/thanhbvha/go-common/v2/websocket/core"
+	"github.com/thanhbvha/go-common/v2/websocket/limiter"
+	"github.com/thanhbvha/go-common/v2/websocket/pubsub"
+	"github.com/thanhbvha/go-common/v2/websocket/routing"
+	natsrouting "github.com/thanhbvha/go-common/v2/websocket/routing/nats"
+	redisrouting "github.com/thanhbvha/go-common/v2/websocket/routing/redis"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 )
 
 const (
-	eventSessionInfo      = "session.info"
-	eventSystemPing       = "system.ping"
-	eventRoomJoin         = "room.join"
-	eventRoomLeave        = "room.leave"
-	eventChatSend         = "chat.send"
-	eventUserNotify       = "user.notify"
-	eventClusterBroadcast = "cluster.broadcast"
+	eventSessionInfo = "session.info"
+	eventSystemPing  = "system.ping"
+	eventRoomJoin    = "room.join"
+	eventRoomLeave   = "room.leave"
+	eventChatSend    = "chat.send"
+	eventUserNotify  = "user.notify"
 )
 
+// application wires the v2 topology: Redis is the session registry, Redis or
+// NATS carries targeted delivery, and every fan-out goes through routing.Router.
 type application struct {
 	limits        exampleconfig.Config
 	manager       *core.Manager
-	redisClient   *commonredis.Client
-	natsClient    *commonnats.Client
+	gateway       *routing.Gateway
+	router        *routing.Router
+	redis         *goredis.Client
+	nats          *gonats.Conn
 	clientToken   string
 	adminToken    string
 	defaultTenant string
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 type roomPayload struct {
@@ -72,10 +81,6 @@ type userNotificationPayload struct {
 	Text   string `json:"text"`
 }
 
-type broadcastPayload struct {
-	Text string `json:"text"`
-}
-
 type demoAuthorizer struct{}
 
 func (demoAuthorizer) CanSubscribe(_ context.Context, identity core.Identity, roomID string) error {
@@ -87,9 +92,6 @@ func (demoAuthorizer) CanSubscribe(_ context.Context, identity core.Identity, ro
 
 func (demoAuthorizer) CanPublish(_ context.Context, identity core.Identity, eventType string) error {
 	if identity.UserID == "" || identity.TenantID == "" {
-		return core.ErrUnauthorized
-	}
-	if eventType == eventClusterBroadcast && identity.AccountID != "admin" {
 		return core.ErrUnauthorized
 	}
 	return nil
@@ -104,7 +106,7 @@ func main() {
 	}
 	configFile := flag.String("config", configPath, "YAML or .env configuration file")
 	stack := flag.String("stack", loaded.ServerStack, "HTTP stack: nethttp, fiber, gin, or echo")
-	broker := flag.String("broker", loaded.ServerBroker, "Broker: standalone, redis, or nats")
+	broker := flag.String("broker", loaded.ServerBroker, "Targeted delivery transport between nodes: redis or nats (Redis always holds the session registry)")
 	address := flag.String("addr", loaded.ServerAddr, "HTTP listen address")
 	redisAddress := flag.String("redis", loaded.ServerRedis, "Redis host:port")
 	natsURL := flag.String("nats", loaded.ServerNATS, "NATS URL")
@@ -112,7 +114,9 @@ func main() {
 	flag.Parse()
 	_ = configFile
 
-	app, err := newApplication(*broker, *redisAddress, *natsURL, *defaultTenant, loaded.ClientToken, loaded.AdminToken, loaded)
+	startup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	app, err := newApplication(startup, *broker, *redisAddress, *natsURL, *defaultTenant, loaded)
+	cancel()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -140,30 +144,72 @@ func main() {
 	}
 }
 
-func newApplication(broker, redisAddress, natsURL, defaultTenant, clientToken, adminToken string, limits exampleconfig.Config) (*application, error) {
-	if clientToken == "" {
+func newApplication(ctx context.Context, broker, redisAddress, natsURL, defaultTenant string, limits exampleconfig.Config) (a *application, result error) {
+	if limits.ClientToken == "" {
 		return nil, errors.New("client_token is required in config or WS_EXAMPLE_CLIENT_TOKEN")
 	}
+	adminToken := limits.AdminToken
 	if adminToken == "" {
-		adminToken = clientToken
+		adminToken = limits.ClientToken
+	}
+	if broker != "redis" && broker != "nats" {
+		return nil, fmt.Errorf("invalid broker %q; use redis or nats", broker)
 	}
 
 	l := logger.New(logger.Options{Level: slog.LevelInfo, StdOut: true})
 	logger.SetDefault(l)
 
-	app := &application{clientToken: clientToken, adminToken: adminToken, defaultTenant: defaultTenant}
-	bus, ownership, err := app.newPubSub(broker, redisAddress, natsURL)
+	a = &application{limits: limits, clientToken: limits.ClientToken, adminToken: adminToken, defaultTenant: defaultTenant}
+	defer func() {
+		if result != nil {
+			_ = a.close()
+			a = nil
+		}
+	}()
+
+	// Delivery messages between nodes are signed; cluster-grade validation
+	// (ValidateProduction) refuses a gateway whose transport is unauthenticated.
+	authenticator, err := pubsub.NewAuthenticator("example", map[string][]byte{"example": []byte(limits.BrokerKey)}, pubsub.AuthRequired)
 	if err != nil {
-		return nil, err
+		return a, errors.New("broker_key (WS_EXAMPLE_BROKER_KEY) must be at least 32 bytes; it authenticates delivery messages between nodes")
+	}
+	signed := routing.WithMessageAuthenticator(authenticator)
+
+	redisOptions, err := redisOptions(redisAddress, limits.ServerRedisUsername, limits.ServerRedisPassword)
+	if err != nil {
+		return a, err
+	}
+	a.redis = goredis.NewClient(redisOptions)
+	if err = a.redis.Ping(ctx).Err(); err != nil {
+		// Never echo the address: it may embed a password.
+		return a, fmt.Errorf("connect Redis: %w", err)
+	}
+	const namespace = "ws-example"
+	registry := redisrouting.NewRegistry(a.redis, namespace)
+
+	var delivery routing.DeliveryTransport
+	if broker == "nats" {
+		if a.nats, err = gonats.Connect(natsURL, gonats.Timeout(5*time.Second), gonats.Name("websocket-example")); err != nil {
+			return a, fmt.Errorf("connect NATS %s: %w", natsURL, err)
+		}
+		delivery = natsrouting.NewTransport(a.nats, namespace, signed)
+	} else {
+		delivery = redisrouting.NewTransport(a.redis, namespace, signed)
 	}
 
-	registry := core.NewEventRegistry()
-	registerHandlers(registry)
+	if a.gateway, err = routing.NewGateway(routing.GatewayConfig{Registry: registry, Transport: delivery}); err != nil {
+		return a, err
+	}
+	if err = a.gateway.Start(ctx); err != nil {
+		return a, fmt.Errorf("start gateway: %w", err)
+	}
+	if a.router, err = routing.NewRouter(routing.RouterConfig{Registry: registry, Transport: delivery}); err != nil {
+		return a, err
+	}
 
 	config := core.DefaultManagerConfig()
-	config.PubSub = bus
-	config.PubSubOwnership = ownership
-	config.EventRegistry = registry
+	config.Distributed = a.gateway // Borrowed; closed after the manager drains.
+	config.EventRegistry = a.events()
 	config.Authorizer = demoAuthorizer{}
 	config.Observer = &core.AtomicObserver{}
 	config.MaxShards = 64
@@ -180,74 +226,60 @@ func newApplication(broker, redisAddress, natsURL, defaultTenant, clientToken, a
 	config.PongWait = 60 * time.Second
 	config.PingPeriod = 50 * time.Second
 	limits.ApplyManagerLimits(&config)
-	app.limits = limits
-
-	app.manager = core.NewManagerWithConfig(config)
-	if readiness, ok := bus.(pubsub.WaitReadyProvider); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := readiness.WaitReady(ctx)
-		cancel()
-		if err != nil {
-			app.close()
-			return nil, fmt.Errorf("wait for %s broker readiness: %w", broker, err)
-		}
+	if a.manager, err = core.NewProductionManager(config); err != nil {
+		return a, err
 	}
-	return app, nil
+	return a, nil
 }
 
-func (a *application) newPubSub(broker, redisAddress, natsURL string) (pubsub.Manager, core.PubSubOwnership, error) {
-	switch broker {
-	case "standalone":
-		return pubsub.NewNoopManager(), core.PubSubOwned, nil
-	case "redis":
-		host, port, ok := strings.Cut(redisAddress, ":")
-		if !ok || host == "" || port == "" {
-			return nil, core.PubSubBorrowed, fmt.Errorf("invalid Redis address %q", redisAddress)
+// redisOptions accepts a plain host:port or a URL (redis://user:pass@host:6379/0,
+// rediss:// for TLS). Credentials may also come from the separate username and
+// password settings, which override the URL so secrets can live in the environment.
+func redisOptions(address, username, password string) (*goredis.Options, error) {
+	options := &goredis.Options{Addr: address}
+	if strings.Contains(address, "://") {
+		var err error
+		if options, err = goredis.ParseURL(address); err != nil {
+			return nil, errors.New("invalid server_redis URL")
 		}
-		redisConfig := commonredis.DefaultConfig()
-		redisConfig.Host = host
-		if _, err := fmt.Sscanf(port, "%d", &redisConfig.Port); err != nil {
-			return nil, core.PubSubBorrowed, fmt.Errorf("invalid Redis port in %q: %w", redisAddress, err)
-		}
-		redisConfig.Logger = logger.Default()
-		a.redisClient = commonredis.New(redisConfig)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := a.redisClient.Connect(ctx); err != nil {
-			return nil, core.PubSubBorrowed, fmt.Errorf("connect Redis: %w", err)
-		}
-		return redispubsub.NewManagerWithClientAndPolicy(a.redisClient, pubsub.FailStartup), core.PubSubOwned, nil
-	case "nats":
-		natsConfig := commonnats.DefaultConfig()
-		natsConfig.URLs = []string{natsURL}
-		natsConfig.Logger = logger.Default()
-		a.natsClient = commonnats.New(natsConfig)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := a.natsClient.Connect(ctx); err != nil {
-			return nil, core.PubSubBorrowed, fmt.Errorf("connect NATS: %w", err)
-		}
-		return natspubsub.NewManagerWithClientAndPolicy(a.natsClient, pubsub.FailStartup), core.PubSubOwned, nil
-	default:
-		return nil, core.PubSubBorrowed, fmt.Errorf("invalid -broker %q; use standalone, redis, or nats", broker)
 	}
+	if username != "" {
+		options.Username = username
+	}
+	if password != "" {
+		options.Password = password
+	}
+	return options, nil
 }
 
-func registerHandlers(registry *core.EventRegistry) {
-	registry.Register(eventSessionInfo, handlerConfig(2*time.Second, 1024, func(_ context.Context, conn *core.Connection, _ core.IncomingMessage) error {
+// events registers the demo protocol. All fan-out goes through routing.Router,
+// so rooms and user notifications work across shards and across nodes.
+func (a *application) events() *core.EventRegistry {
+	registry := core.NewEventRegistry()
+	authz := demoAuthorizer{}
+	register := func(event string, maxPayload int, handler core.ContextJobHandler) {
+		registry.Register(event, core.HandlerConfig{Timeout: 3 * time.Second, MaxPayloadBytes: maxPayload, Handler: handler})
+	}
+	// deliver maps a Router outcome to an error so the client sees one failure shape.
+	deliver := func(result routing.DeliveryResult, err error) error {
+		if err == nil && result.Retryable() {
+			err = routing.ErrUnavailable
+		}
+		return err
+	}
+
+	register(eventSessionInfo, 1024, func(_ context.Context, conn *core.Connection, _ core.IncomingMessage) error {
 		return sendEvent(conn, "session.info.result", map[string]any{
 			"identity":    conn.Identity(),
 			"shard_id":    conn.GetShardID(),
 			"request_id":  conn.GetRequestID(),
 			"server_time": time.Now().UTC(),
 		})
-	}))
-
-	registry.Register(eventSystemPing, handlerConfig(time.Second, 1024, func(_ context.Context, conn *core.Connection, _ core.IncomingMessage) error {
+	})
+	register(eventSystemPing, 1024, func(_ context.Context, conn *core.Connection, _ core.IncomingMessage) error {
 		return sendEvent(conn, "system.pong", map[string]any{"server_time": time.Now().UTC()})
-	}))
-
-	registry.Register(eventRoomJoin, handlerConfig(2*time.Second, 4*1024, func(ctx context.Context, conn *core.Connection, message core.IncomingMessage) error {
+	})
+	register(eventRoomJoin, 4*1024, func(ctx context.Context, conn *core.Connection, message core.IncomingMessage) error {
 		var payload roomPayload
 		if err := decodePayload(message.Data, &payload); err != nil {
 			return sendError(conn, eventRoomJoin, err)
@@ -255,10 +287,9 @@ func registerHandlers(registry *core.EventRegistry) {
 		if err := conn.GetShard().JoinRoom(ctx, payload.RoomID, conn); err != nil {
 			return sendError(conn, eventRoomJoin, err)
 		}
-		return sendEvent(conn, "room.joined", map[string]any{"room_id": payload.RoomID, "members": conn.GetShard().GetRoomSize(payload.RoomID)})
-	}))
-
-	registry.Register(eventRoomLeave, handlerConfig(2*time.Second, 4*1024, func(ctx context.Context, conn *core.Connection, message core.IncomingMessage) error {
+		return sendEvent(conn, "room.joined", map[string]any{"room_id": payload.RoomID})
+	})
+	register(eventRoomLeave, 4*1024, func(ctx context.Context, conn *core.Connection, message core.IncomingMessage) error {
 		var payload roomPayload
 		if err := decodePayload(message.Data, &payload); err != nil {
 			return sendError(conn, eventRoomLeave, err)
@@ -267,34 +298,40 @@ func registerHandlers(registry *core.EventRegistry) {
 			return sendError(conn, eventRoomLeave, err)
 		}
 		return sendEvent(conn, "room.left", map[string]any{"room_id": payload.RoomID})
-	}))
-
-	registry.Register(eventChatSend, handlerConfig(2*time.Second, 8*1024, func(_ context.Context, conn *core.Connection, message core.IncomingMessage) error {
+	})
+	register(eventChatSend, 8*1024, func(ctx context.Context, conn *core.Connection, message core.IncomingMessage) error {
 		var payload chatPayload
 		if err := decodePayload(message.Data, &payload); err != nil {
 			return sendError(conn, eventChatSend, err)
 		}
 		if payload.Text == "" {
-			return sendError(conn, eventChatSend, errors.New("text is required"))
+			return sendError(conn, eventChatSend, xerrors.New("TEXT_REQUIRED", "Text is required", http.StatusBadRequest))
+		}
+		identity := conn.Identity()
+		if err := authz.CanSubscribe(ctx, identity, payload.RoomID); err != nil {
+			return sendError(conn, eventChatSend, err)
 		}
 		outgoing, err := json.Marshal(core.OutgoingMessage{Type: "chat.message", RequestID: conn.GetRequestID(), Data: map[string]any{
 			"room_id": payload.RoomID,
 			"text":    payload.Text,
-			"sender":  conn.Identity(),
+			"sender":  identity,
 			"sent_at": time.Now().UTC(),
 		}})
 		if err != nil {
 			return err
 		}
-		conn.GetShard().SendToRoom(payload.RoomID, outgoing)
-		conn.GetShard().BroadcastRoomMessage(payload.RoomID, outgoing)
+		if err = deliver(a.router.SendToRoom(ctx, identity.TenantID, payload.RoomID, outgoing, routing.NewID())); err != nil {
+			return sendError(conn, eventChatSend, err)
+		}
 		return nil
-	}))
-
-	registry.Register(eventUserNotify, handlerConfig(2*time.Second, 8*1024, func(_ context.Context, conn *core.Connection, message core.IncomingMessage) error {
+	})
+	register(eventUserNotify, 8*1024, func(ctx context.Context, conn *core.Connection, message core.IncomingMessage) error {
 		var payload userNotificationPayload
 		if err := decodePayload(message.Data, &payload); err != nil {
 			return sendError(conn, eventUserNotify, err)
+		}
+		if payload.UserID == "" {
+			return sendError(conn, eventUserNotify, xerrors.New("USER_REQUIRED", "user_id is required", http.StatusBadRequest))
 		}
 		outgoing, err := json.Marshal(core.OutgoingMessage{Type: "user.notification", RequestID: conn.GetRequestID(), Data: map[string]any{
 			"text":    payload.Text,
@@ -304,39 +341,21 @@ func registerHandlers(registry *core.EventRegistry) {
 		if err != nil {
 			return err
 		}
-		conn.GetShard().SendToUser(payload.UserID, outgoing)
-		conn.GetShard().BroadcastUserNotification(payload.UserID, outgoing)
-		return nil
-	}))
-
-	registry.Register(eventClusterBroadcast, handlerConfig(2*time.Second, 8*1024, func(_ context.Context, conn *core.Connection, message core.IncomingMessage) error {
-		var payload broadcastPayload
-		if err := decodePayload(message.Data, &payload); err != nil {
-			return sendError(conn, eventClusterBroadcast, err)
+		// The tenant always comes from the verified identity, never the payload.
+		if err = deliver(a.router.SendToUser(ctx, conn.Identity().TenantID, payload.UserID, outgoing, routing.NewID())); err != nil {
+			return sendError(conn, eventUserNotify, err)
 		}
-		outgoing, err := json.Marshal(core.OutgoingMessage{Type: "cluster.broadcast", RequestID: conn.GetRequestID(), Data: map[string]any{
-			"text":    payload.Text,
-			"sender":  conn.GetUserID(),
-			"sent_at": time.Now().UTC(),
-		}})
-		if err != nil {
-			return err
-		}
-		conn.GetShard().BroadcastGlobal(outgoing)
 		return nil
-	}))
-}
-
-func handlerConfig(timeout time.Duration, maxPayloadBytes int, handler core.ContextJobHandler) core.HandlerConfig {
-	return core.HandlerConfig{Timeout: timeout, MaxPayloadBytes: maxPayloadBytes, Handler: handler}
+	})
+	return registry
 }
 
 func decodePayload(data []byte, destination any) error {
 	if len(data) == 0 || string(data) == "null" {
-		return errors.New("payload is required")
+		return xerrors.New("PAYLOAD_REQUIRED", "Payload is required", http.StatusBadRequest)
 	}
 	if err := json.Unmarshal(data, destination); err != nil {
-		return fmt.Errorf("invalid payload: %w", err)
+		return xerrors.Wrap(err, "INVALID_PAYLOAD", "Invalid event payload", http.StatusBadRequest)
 	}
 	return nil
 }
@@ -348,11 +367,55 @@ func sendEvent(conn *core.Connection, eventType string, data any) error {
 	return nil
 }
 
-func sendError(conn *core.Connection, source string, err error) error {
-	if !conn.SendJSON(core.OutgoingMessage{Type: "error", Data: map[string]any{"source": source, "message": err.Error()}, RequestID: conn.GetRequestID()}) {
-		return errors.New("outbound queue rejected error response")
+type errorEventSender interface {
+	SendJSON(any) bool
+	GetRequestID() string
+}
+
+// eventErrorPayload is the complete public error contract. Diagnostic causes,
+// fields, and stacks are never serialized into the WebSocket envelope.
+type eventErrorPayload struct {
+	Source  string `json:"source"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func publicEventError(source string, err error, requestID string) core.OutgoingMessage {
+	publicErr := err
+	switch {
+	case errors.Is(err, core.ErrUnauthorized):
+		publicErr = xerrors.Wrap(err, "FORBIDDEN", "You do not have permission to perform this operation", http.StatusForbidden)
+	case errors.Is(err, core.ErrRoomLimit):
+		publicErr = xerrors.Wrap(err, "ROOM_LIMIT", "Room subscription limit reached", http.StatusTooManyRequests)
+	case errors.Is(err, core.ErrInvalidPayload):
+		publicErr = xerrors.Wrap(err, "INVALID_PAYLOAD", "Invalid event payload", http.StatusBadRequest)
+	case errors.Is(err, core.ErrPayloadTooLarge):
+		publicErr = xerrors.Wrap(err, "PAYLOAD_TOO_LARGE", "Event payload exceeds the size limit", http.StatusRequestEntityTooLarge)
+	case errors.Is(err, core.ErrConnectionInactive), errors.Is(err, core.ErrConnectionClosed):
+		publicErr = xerrors.Wrap(err, "CONNECTION_INACTIVE", "Connection is no longer active", http.StatusConflict)
+	case errors.Is(err, context.DeadlineExceeded):
+		publicErr = xerrors.Wrap(err, "REQUEST_TIMEOUT", "Request timed out", http.StatusRequestTimeout)
 	}
-	return nil
+	// Explicit xerrors 4xx messages are public application validation errors.
+	// Unknown errors and all 5xx details have one stable public fallback.
+	public := response.FromError(publicErr, requestID)
+	if public.Code < 400 || public.Code >= 500 {
+		public = response.NewHTTPError(http.StatusInternalServerError, "INTERNAL_ERROR", "", requestID)
+	}
+	return core.OutgoingMessage{Type: "error", Data: eventErrorPayload{Source: source, Code: public.Status, Message: public.Message}, RequestID: requestID}
+}
+
+func sendError(conn errorEventSender, source string, err error) error {
+	if err == nil {
+		err = errors.New("websocket: missing event failure cause")
+	}
+	logger.ErrorAsync("WebSocket event failed", "source", source, "request_id", conn.GetRequestID(), "error", err)
+	if !conn.SendJSON(publicEventError(source, err, conn.GetRequestID())) {
+		return errors.Join(err, errors.New("outbound queue rejected error response"))
+	}
+	// Preserve the diagnostic cause for core EventError/trace accounting after
+	// the safe client response has been queued.
+	return err
 }
 
 func (a *application) authenticate(userID, tenantID, accountID, sessionID, authorization string) (core.Identity, error) {
@@ -379,33 +442,22 @@ func validBearerToken(authorization, expected string) bool {
 	return ok && strings.EqualFold(scheme, "Bearer") && token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
-func authenticateDemo(userID, authorization string) (string, error) {
-	expected := os.Getenv("WS_DEMO_TOKEN")
-	if expected == "" || !validBearerToken(authorization, expected) {
-		return "", errors.New("invalid demo token")
-	}
-	if userID == "" {
-		return "", errors.New("user_id is required")
-	}
-	return userID, nil
-}
-
 func (a *application) adminAuthorized(authorization string) bool {
 	return validBearerToken(authorization, a.adminToken)
 }
 
-func (a *application) adapterLimiters() (*limiter.RateLimiter, *limiter.ConnectionLimiter) {
+func (a *application) adapterLimiters() (*limiter.KeyedRateLimiter, *limiter.ConnectionLimiter) {
 	limits := a.limits
 	if limits.MaxConnectionsPerIP == 0 {
 		limits = exampleconfig.Default()
 	}
-	return limiter.NewRateLimiter(limits.UpgradeRate, limits.UpgradeBurst), limiter.NewConnectionLimiter(limits.MaxConnectionsPerIP)
+	return limiter.NewKeyedRateLimiter(limits.UpgradeRate, limits.UpgradeBurst, 0, 0), limiter.NewConnectionLimiter(limits.MaxConnectionsPerIP)
 }
 
 func (a *application) runNetHTTP(address string) error {
 	rateLimiter, connectionLimiter := a.adapterLimiters()
 	handler := wsNetHTTP.NewHandler(wsNetHTTP.Config{
-		Manager: a.manager, RateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter,
+		Manager: a.manager, IPRateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter, AdminToken: a.adminToken,
 		AuthenticateIdentity: func(r *http.Request) (core.Identity, error) {
 			query := r.URL.Query()
 			return a.authenticate(query.Get("user_id"), query.Get("tenant_id"), query.Get("account_id"), query.Get("session_id"), r.Header.Get("Authorization"))
@@ -414,7 +466,9 @@ func (a *application) runNetHTTP(address string) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", handler.HandleUpgrade)
-	mux.HandleFunc("/health", handler.HandleHealthCheck)
+	mux.HandleFunc("/livez", handler.HandleLive)
+	mux.HandleFunc("/readyz", handler.HandleReady)
+	mux.HandleFunc("/health", handler.HandleReady) // Kept for existing probes and scripts.
 	mux.HandleFunc("/admin/stats", a.netHTTPAdmin(handler.HandleStats))
 	mux.HandleFunc("/admin/shard", a.netHTTPAdmin(handler.HandleShardManagement))
 	server := &http.Server{Addr: address, Handler: nethttpmw.Recover(mux), ReadHeaderTimeout: 5 * time.Second}
@@ -434,7 +488,7 @@ func (a *application) netHTTPAdmin(next http.HandlerFunc) http.HandlerFunc {
 func (a *application) runGin(address string) error {
 	rateLimiter, connectionLimiter := a.adapterLimiters()
 	handler := wsGin.NewHandler(wsGin.Config{
-		Manager: a.manager, RateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter,
+		Manager: a.manager, IPRateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter, AdminToken: a.adminToken,
 		AuthenticateIdentity: func(c *gin.Context) (core.Identity, error) {
 			return a.authenticate(c.Query("user_id"), c.Query("tenant_id"), c.Query("account_id"), c.Query("session_id"), c.GetHeader("Authorization"))
 		},
@@ -443,7 +497,9 @@ func (a *application) runGin(address string) error {
 	router := gin.New()
 	router.Use(ginmw.Recover())
 	router.GET("/ws", handler.HandleUpgrade)
-	router.GET("/health", handler.HandleHealthCheck)
+	router.GET("/livez", handler.HandleLive)
+	router.GET("/readyz", handler.HandleReady)
+	router.GET("/health", handler.HandleReady) // Kept for existing probes and scripts.
 	admin := router.Group("/admin", func(c *gin.Context) {
 		if !a.adminAuthorized(c.GetHeader("Authorization")) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
@@ -457,7 +513,7 @@ func (a *application) runGin(address string) error {
 func (a *application) runEcho(address string) error {
 	rateLimiter, connectionLimiter := a.adapterLimiters()
 	handler := wsEcho.NewHandler(wsEcho.Config{
-		Manager: a.manager, RateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter,
+		Manager: a.manager, IPRateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter, AdminToken: a.adminToken,
 		AuthenticateIdentity: func(c echo.Context) (core.Identity, error) {
 			return a.authenticate(c.QueryParam("user_id"), c.QueryParam("tenant_id"), c.QueryParam("account_id"), c.QueryParam("session_id"), c.Request().Header.Get("Authorization"))
 		},
@@ -466,7 +522,9 @@ func (a *application) runEcho(address string) error {
 	e.HideBanner, e.HidePort = true, true
 	e.Use(echomw.Recover())
 	e.GET("/ws", handler.HandleUpgrade)
-	e.GET("/health", handler.HandleHealthCheck)
+	e.GET("/livez", handler.HandleLive)
+	e.GET("/readyz", handler.HandleReady)
+	e.GET("/health", handler.HandleReady) // Kept for existing probes and scripts.
 	admin := e.Group("/admin", func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			if !a.adminAuthorized(c.Request().Header.Get("Authorization")) {
@@ -485,7 +543,7 @@ func (a *application) runEcho(address string) error {
 func (a *application) runFiber(address string) error {
 	rateLimiter, connectionLimiter := a.adapterLimiters()
 	handler := wsFiber.NewHandler(wsFiber.Config{
-		Manager: a.manager, RateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter,
+		Manager: a.manager, IPRateLimiter: rateLimiter, ConnectionLimiter: connectionLimiter, AdminToken: a.adminToken,
 		AuthenticateIdentity: func(c *fiber.Ctx) (core.Identity, error) {
 			return a.authenticate(c.Query("user_id"), c.Query("tenant_id"), c.Query("account_id"), c.Query("session_id"), c.Get("Authorization"))
 		},
@@ -493,7 +551,9 @@ func (a *application) runFiber(address string) error {
 	app := fiber.New(fiber.Config{ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second})
 	app.Use(fibermw.Recover())
 	app.Get("/ws", handler.HandleUpgrade)
-	app.Get("/health", handler.HandleHealthCheck)
+	app.Get("/livez", handler.HandleLive)
+	app.Get("/readyz", handler.HandleReady)
+	app.Get("/health", handler.HandleReady) // Kept for existing probes and scripts.
 	admin := app.Group("/admin", func(c *fiber.Ctx) error {
 		if !a.adminAuthorized(c.Get("Authorization")) {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
@@ -543,17 +603,28 @@ func (a *application) shutdown(shutdownHTTP func(context.Context) error) error {
 	return errors.Join(httpErr, a.manager.Shutdown(managerCtx))
 }
 
-func (a *application) close() {
-	if a.manager != nil && a.manager.State() != core.StateStopped {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = a.manager.Shutdown(ctx)
-		cancel()
-	}
-	if a.redisClient != nil {
-		_ = a.redisClient.Close()
-	}
-	if a.natsClient != nil {
-		_ = a.natsClient.Close()
-	}
-	logger.Close()
+// close is idempotent. Order matters: drain sockets first, then close the
+// gateway (which releases leases), then the broker connections.
+func (a *application) close() error {
+	a.closeOnce.Do(func() {
+		step := func(close func(context.Context) error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			a.closeErr = errors.Join(a.closeErr, close(ctx))
+		}
+		if a.manager != nil && a.manager.State() != core.StateStopped {
+			step(a.manager.Shutdown)
+		}
+		if a.gateway != nil {
+			step(a.gateway.Close)
+		}
+		if a.nats != nil {
+			a.nats.Close()
+		}
+		if a.redis != nil {
+			a.closeErr = errors.Join(a.closeErr, a.redis.Close())
+		}
+		logger.Close()
+	})
+	return a.closeErr
 }

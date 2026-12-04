@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/utils/graceful"
+	"github.com/thanhbvha/go-common/v2/utils/graceful"
 )
 
 func TestShutdownExecutesHooksOnceInLIFOOrder(t *testing.T) {
@@ -38,6 +39,16 @@ func TestShutdownJoinsErrorsAndRecoversPanics(t *testing.T) {
 	err := shutdown.Execute()
 	if !errors.Is(err, errClose) {
 		t.Fatalf("Execute() error = %v", err)
+	}
+}
+
+func TestShutdownPanicMessageIsBounded(t *testing.T) {
+	huge := strings.Repeat("private-row ", 10_000)
+	shutdown := graceful.NewShutdown(time.Second)
+	shutdown.Register(func(context.Context) error { panic(huge) })
+	err := shutdown.Execute()
+	if err == nil || len(err.Error()) > 5*1024 || !strings.Contains(err.Error(), "[truncated]") {
+		t.Fatalf("panic error not bounded: %d bytes", len(err.Error()))
 	}
 }
 

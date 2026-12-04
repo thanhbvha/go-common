@@ -17,18 +17,26 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/robfig/cron/v3"
-	"github.com/thanhbvha/go-common/cache"
+	"github.com/thanhbvha/go-common/v2/cache"
 )
+
+type testLeaseProvider struct{ lock *cache.RedisLock }
+
+func (p *testLeaseProvider) NewSession() (Lease, error) { return p.lock.NewSession() }
 
 func quietOptions() []Option {
 	return []Option{WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))}
 }
-func redisFixture(t *testing.T) (*miniredis.Miniredis, *cache.RedisLock) {
+func redisFixture(t *testing.T) (*miniredis.Miniredis, *testLeaseProvider) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true, MaxRetries: -1})
 	t.Cleanup(func() { _ = client.Close() })
-	return mr, cache.NewRedisLock(client)
+	lock, err := cache.NewRedisLock(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mr, &testLeaseProvider{lock}
 }
 func wait(t *testing.T, ch <-chan struct{}) {
 	t.Helper()
@@ -47,7 +55,7 @@ func invocation(s *Scheduler, at time.Time) <-chan struct{} {
 func config(run func(context.Context) error) DistributedConfig {
 	return DistributedConfig{JobName: "report", Schedule: "* * * * * *", LockTTL: time.Second, Run: run}
 }
-func register(t *testing.T, s *Scheduler, cfg DistributedConfig, lock *cache.RedisLock) {
+func register(t *testing.T, s *Scheduler, cfg DistributedConfig, lock LeaseProvider) {
 	t.Helper()
 	if _, err := s.AddDistributedJob(cfg, lock); err != nil {
 		t.Fatal(err)
@@ -181,7 +189,7 @@ func TestValidation(t *testing.T) {
 	if _, err := s.AddDistributedJob(valid, nil); err == nil {
 		t.Fatal("accepted nil lock")
 	}
-	if _, err := s.AddDistributedJob(valid, &cache.RedisLock{}); err == nil {
+	if _, err := s.AddDistributedJob(valid, &testLeaseProvider{&cache.RedisLock{}}); err == nil {
 		t.Fatal("accepted nil client")
 	}
 	register(t, s, valid, lock)
@@ -218,6 +226,41 @@ func TestLocalResultsAndPanicRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPanicValueIsBounded(t *testing.T) {
+	huge := strings.Repeat("private-row ", 10_000)
+	var logs bytes.Buffer
+	var mu sync.Mutex
+	results := make(chan Result, 1)
+	s := NewScheduler(
+		WithLogger(slog.New(slog.NewTextHandler(&lockedWriter{w: &logs, mu: &mu}, nil))),
+		WithObserver(func(r Result) { results <- r }),
+	)
+	if _, err := s.AddJob(JobConfig{JobName: "big", Schedule: "* * * * * *", Run: func(context.Context) error { panic(huge) }}); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, invocation(s, time.Now()))
+	r := <-results
+	if r.Status != "panic" || len(r.Err.Error()) > 5*1024 || !strings.Contains(r.Err.Error(), "[truncated]") {
+		t.Fatalf("panic error not bounded: status=%s len=%d", r.Status, len(r.Err.Error()))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if logs.Len() == 0 || strings.Contains(logs.String(), huge) {
+		t.Fatalf("panic log missing or unbounded: %d bytes", logs.Len())
+	}
+}
+
+type lockedWriter struct {
+	w  io.Writer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 func TestLocalOverlapPolicy(t *testing.T) {
@@ -428,6 +471,71 @@ func TestScheduledJobDeliversDueTimestamp(t *testing.T) {
 	job.Run()
 	if got := <-received; !got.Equal(due) {
 		t.Fatalf("got %v want %v", got, due)
+	}
+}
+
+// The engine loop calls Next once per dispatch; it must not block while earlier
+// occurrences wait for their goroutines to start.
+func TestNextDoesNotBlockWithinBuffer(t *testing.T) {
+	schedule, err := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow).Parse("* * * * * *")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &scheduledJob{schedule: schedule, due: make(chan time.Time, dueBuffer), run: func(time.Time) {}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		now := time.Now()
+		for range dueBuffer + 1 { // the first call only primes next
+			job.Next(now)
+			now = now.Add(time.Second)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Next blocked before the due buffer was full")
+	}
+}
+
+func TestAddJobValidation(t *testing.T) {
+	run := func(context.Context) error { return nil }
+	for name, tc := range map[string]struct {
+		cfg     JobConfig
+		options []Option
+	}{
+		"negative timeout": {cfg: JobConfig{JobName: "a", Schedule: "* * * * * *", Run: run, Timeout: -time.Second}},
+		"invalid overlap":  {cfg: JobConfig{JobName: "a", Schedule: "* * * * * *", Run: run}, options: []Option{WithOverlapPolicy(OverlapPolicy(99))}},
+		"empty name":       {cfg: JobConfig{Schedule: "* * * * * *", Run: run}},
+		"empty schedule":   {cfg: JobConfig{JobName: "a", Run: run}},
+		"nil callback":     {cfg: JobConfig{JobName: "a", Schedule: "* * * * * *"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := NewScheduler(tc.options...).AddJob(tc.cfg); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
+func TestDistributedConfigValidation(t *testing.T) {
+	_, lock := redisFixture(t)
+	for name, mutate := range map[string]func(*DistributedConfig){
+		"lock timeout too long": func(c *DistributedConfig) { c.LockTimeout = c.LockTTL / 2 },
+		"negative lock timeout": func(c *DistributedConfig) { c.LockTimeout = -time.Second },
+		"lock ttl below 30ms":   func(c *DistributedConfig) { c.LockTTL = 29 * time.Millisecond },
+		"empty schedule":        func(c *DistributedConfig) { c.Schedule = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config(func(context.Context) error { return nil })
+			mutate(&cfg)
+			if _, err := NewScheduler().AddDistributedJob(cfg, lock); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+	if _, err := NewScheduler(WithNamespace("  ")).AddDistributedJob(config(func(context.Context) error { return nil }), lock); err == nil {
+		t.Fatal("accepted blank namespace")
 	}
 }
 

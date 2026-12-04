@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 )
 
 var ErrAADRequired = errors.New("auth: additional authenticated data is required")

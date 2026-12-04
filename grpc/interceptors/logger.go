@@ -2,10 +2,12 @@ package interceptors
 
 import (
 	"context"
+	"strings"
 	"time"
 
-	"github.com/thanhbvha/go-common/logger"
+	"github.com/thanhbvha/go-common/v2/logger"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -30,10 +32,28 @@ func StreamServerLogger() grpc.StreamServerInterceptor {
 }
 
 func logRPC(ctx context.Context, method string, start time.Time, err error) {
-	fields := []any{"method", method, "latency", time.Since(start).String(), "status_code", status.Code(toStatus(err)).String()}
-	if err != nil {
-		logger.ErrorWithContext(ctx, "gRPC Request Failed", fields...)
-	} else {
+	code := status.Code(toStatus(err))
+	fields := []any{"method", method, "latency", time.Since(start).String(), "status_code", code.String()}
+	switch {
+	case strings.HasPrefix(method, healthPrefix):
+		// Probes run every few seconds per pod; keep them out of normal log volume.
+		logger.DebugWithContext(ctx, "gRPC Health Probe", fields...)
+	case err == nil:
 		logger.InfoWithContext(ctx, "gRPC Request OK", fields...)
+	case isServerFault(code):
+		logger.ErrorWithContext(ctx, "gRPC Request Failed", fields...)
+	default:
+		// Client mistakes and cancellations are expected traffic, not alerts.
+		logger.WarnWithContext(ctx, "gRPC Request Rejected", fields...)
 	}
+}
+
+const healthPrefix = "/grpc.health.v1.Health/"
+
+func isServerFault(code codes.Code) bool {
+	switch code {
+	case codes.Internal, codes.Unknown, codes.DataLoss, codes.Unavailable:
+		return true
+	}
+	return false
 }

@@ -6,15 +6,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thanhbvha/go-common/v2/xerrors"
 	"github.com/vikstrous/dataloadgen"
 )
 
 // BatchFunc returns values by key. Missing entries become ErrNotFound.
 type BatchFunc[K comparable, V any] func(context.Context, []K) (map[K]V, error)
 
+// Both are xerrors 4xx, so ErrorPresenter publishes them instead of masking
+// them as 500. ErrNotFound is xerrors.ErrNotFound: errors.Is matches by code.
 var (
-	ErrNotFound    = errors.New("graphql: key not found")
-	ErrLoaderLimit = errors.New("graphql: loader key budget exceeded")
+	ErrNotFound    = xerrors.ErrNotFound
+	ErrLoaderLimit = xerrors.New("LOADER_LIMIT_EXCEEDED", "Operation exceeds loader limits", 422)
 )
 
 // LoaderConfig bounds work for one request. Zero uses defaults; negative is invalid.

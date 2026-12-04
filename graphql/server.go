@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 	"github.com/99designs/gqlgen/graphql/handler/extension"
 	"github.com/99designs/gqlgen/graphql/handler/lru"
 	"github.com/99designs/gqlgen/graphql/handler/transport"
-	"github.com/thanhbvha/go-common/internal/httpkit"
+	"github.com/thanhbvha/go-common/v2/internal/httpkit"
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
@@ -28,14 +29,18 @@ import (
 type Config struct {
 	// RequestSetup runs after admission/body guards with the bounded request
 	// context. Use it to create request-scoped loaders after authentication.
-	RequestSetup          func(context.Context) (context.Context, error)
-	EnableTelemetry       bool
-	EnableGET             bool
-	EnableIntrospection   bool
-	EnableSuggestions     bool
-	MaxBodyBytes          int64
-	ParserTokenLimit      int
-	MaxDepth              int
+	RequestSetup        func(context.Context) (context.Context, error)
+	EnableTelemetry     bool
+	EnableGET           bool
+	EnableIntrospection bool
+	EnableSuggestions   bool
+	MaxBodyBytes        int64
+	ParserTokenLimit    int
+	MaxDepth            int
+	// MaxFields counts expanded field occurrences and also bounds depth and
+	// fragment fan-out. ComplexityLimit is gqlgen's cost budget: without custom
+	// complexity functions each field costs about 1, so keep it >= MaxFields or
+	// it is the only limit that applies.
 	MaxFields             int
 	ComplexityLimit       int
 	RequestTimeout        time.Duration
@@ -202,11 +207,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		body := http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes)
 		defer body.Close()
+		// A slow sender must not hold an admission slot past RequestTimeout, even
+		// when the host sets no ReadTimeout. Unsupported writers (tests) ignore it.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(s.cfg.RequestTimeout))
 		data, err := io.ReadAll(body)
+		if err == nil {
+			// Only on success: on failure the deferred Close must not block draining a stalled body.
+			_ = rc.SetReadDeadline(time.Time{})
+		}
 		if err != nil {
 			var sizeErr *http.MaxBytesError
 			if errors.As(err, &sizeErr) {
 				reject(413, "REQUEST_TOO_LARGE", "Request is too large")
+			} else if errors.Is(err, os.ErrDeadlineExceeded) {
+				reject(408, "REQUEST_TIMEOUT", "Request cancelled or timed out")
 			} else {
 				reject(400, "BAD_REQUEST", "Could not read request body")
 			}

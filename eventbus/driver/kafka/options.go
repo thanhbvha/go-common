@@ -3,13 +3,21 @@ package kafka
 import (
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus"
 )
 
 // WithPartitions sets the number of partitions when auto-creating topics.
 // Default is 1.
 func WithPartitions(partitions int32) eventbus.TopologyOption {
 	return eventbus.WithOption("kafka.partitions", partitions)
+}
+
+// WithAuxPartitions sets the partition count of the auxiliary topics: the DLQ
+// and the delay tiers. They carry far less traffic than the main topic, so a
+// smaller count saves broker partitions. When unset they use WithPartitions.
+// The main topic and subscriber retry topics always use WithPartitions.
+func WithAuxPartitions(partitions int32) eventbus.TopologyOption {
+	return eventbus.WithOption(kafkaAuxPartitionsOption, partitions)
 }
 
 // WithReplicationFactor sets the replication factor when auto-creating topics.

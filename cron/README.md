@@ -13,7 +13,7 @@ Use `cron.ExecutionFromContext(ctx)` inside callbacks to obtain `JobName` and
 | --- | --- |
 | `NewScheduler(options ...Option)` | Configure timezone, namespace, logger, observer and local overlap policy. |
 | `AddJob(JobConfig)` | Register a named local job with `Run func(context.Context) error`. |
-| `AddDistributedJob(DistributedConfig, *cache.RedisLock)` | Register a named distributed job with the same callback contract. |
+| `AddDistributedJob(DistributedConfig, LeaseProvider)` | Register a named distributed job with the same callback contract. |
 | `Start()` | Begin dispatching jobs; repeated calls have no effect. |
 | `Shutdown(context.Context) error` | Stop dispatch, cancel callbacks and wait within the caller's deadline. |
 | `ExecutionFromContext(context.Context)` | Read the job name and scheduled timestamp for an idempotency key. |
@@ -85,7 +85,7 @@ _, err := scheduler.AddDistributedJob(cron.DistributedConfig{
         slog.InfoContext(ctx, "generating report", "idempotency_key", key)
         return nil
     },
-}, cache.NewRedisLock(rdb))
+}, cronredis.New(rdb))
 if err != nil { return err }
 scheduler.Start()
 // On SIGTERM / SIGINT, before closing DB/Redis:
@@ -99,7 +99,7 @@ if err := scheduler.Shutdown(ctx); err != nil {
 ```
 
 The snippets use `context`, `errors`, `log/slog`, `time`, `go-redis/v9` and the
-`cache`/`cron` packages. They belong inside an application function returning
+`cron` and `cron/lease/redis` packages (alias `cronredis`). They belong inside an application function returning
 `error`. See `examples/cron` for complete runnable programs.
 
 ## Execution and delivery contract
@@ -151,7 +151,9 @@ this scheduler does not supply one and does not automatically retry side effects
 - Negative timeouts, invalid/impossible schedules, duplicate names, nil callbacks,
   empty namespaces for distributed jobs, invalid lease settings, relative
   distributed schedules and nil locks are rejected during registration. A zero execution timeout means no deadline.
-- Panics are recovered per execution and logged with stack traces. `Result`
+- Panics are recovered per execution and logged with a bounded message and
+  stack trace. Panic values and returned errors still reach logs and observers
+  as written: never panic or return errors containing private data. `Result`
   exposes job, scheduled/start times, duration, error and status. Status values:
   `success`, `failed`, `panic`, `timeout`, `canceled`, `lease_lost`,
   `skipped_running`, `skipped_lock`, `skipped_slot`. Observer panics are isolated.
@@ -171,20 +173,41 @@ this scheduler does not supply one and does not automatically retry side effects
 
 ## Application lifecycle and deployment
 
-Register all jobs, call `Start()`, and handle SIGINT/SIGTERM with `Shutdown(ctx)`
-before closing Redis/DB clients. A shutdown deadline bounds the caller's wait;
+In a service, let `foundation.App.Run` own signals and shutdown order. Register the
+scheduler as one component and list the resources jobs use (database, Redis) in
+`DependsOn` so they close after it:
+
+```go
+app.Register(foundation.Component{
+    Name:  "cron",
+    Start: func(context.Context) error { scheduler.Start(); return nil },
+    Stop:  scheduler.Shutdown, // bounded by foundation.Config.ShutdownTimeout
+})
+```
+
+Without foundation, register all jobs, call `Start()`, and handle SIGINT/SIGTERM
+with `Shutdown(ctx)` before closing Redis/DB clients. Do not combine both. A shutdown deadline bounds the caller's wait;
 callbacks must honor context cancellation. If shutdown times out, keep resources
 open while waiting again or let the supervisor enforce a hard process deadline.
 Create a new scheduler to restart after shutdown.
 
-Use a namespace specific to your service/environment. Do not mix scheduler
-versions with different locking protocols when duplicate execution matters:
-quiesce old schedulers, wait for running jobs/lease TTLs, then start the new
-version. Changing a namespace, job name or schedule requires the same coordination
-and may permit new execution.
+Use a namespace specific to your service/environment. Changing a namespace, job
+name or schedule may permit a new execution: when duplicates matter, quiesce the
+old schedulers and wait for running jobs and lease TTLs before starting the new
+configuration.
 
-See [the runnable examples](../examples/cron/README.md) for local and distributed
-modes, bounded Redis transport settings and signal handling.
+The core cron package uses a generic `LeaseProvider` and does not import cache or
+Redis. Import `cronredis "github.com/thanhbvha/go-common/v2/cron/lease/redis"`
+for Redis sessions. The adapter borrows its client; close it after scheduler drain.
+Custom providers must honor operation contexts and create independent ownership
+sessions. Session keys cannot be reacquired after success or an ambiguous result.
+
+See [the runnable examples](../examples/cron/README.md) for local, distributed and
+foundation modes, bounded Redis transport settings and signal handling.
+
+Each job buffers up to 64 dispatched-but-not-started occurrences. A job goroutine
+starved of CPU for longer than 64 schedule periods would block the engine loop
+(and with it `AddJob`/`Shutdown`); this needs extreme throttling or a frozen process.
 
 ## Verification
 

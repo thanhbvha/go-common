@@ -7,23 +7,35 @@ import (
 	"crypto/sha256"
 	"io"
 	"sync"
+	"sync/atomic"
 
-	"github.com/thanhbvha/go-common/utils/crypt"
+	"github.com/thanhbvha/go-common/v2/utils/crypt"
 )
+
+// maxGCMEncryptions is NIST SP 800-38D's limit for random 96-bit nonces under
+// one key (2^32). The counter is per process, so it only bounds this instance.
+const maxGCMEncryptions = 1 << 32
 
 type cachedAEADKey struct {
 	id     string
 	digest [sha256.Size]byte
 }
 
-type aeadCache struct {
-	values sync.Map
+type cachedAEAD struct {
+	aead  cipher.AEAD
+	count atomic.Uint64
 }
 
-func (c *aeadCache) load(keyID string, key []byte) (cipher.AEAD, error) {
+type aeadCache struct {
+	values sync.Map
+	// limit overrides maxGCMEncryptions in tests.
+	limit uint64
+}
+
+func (c *aeadCache) load(keyID string, key []byte) (*cachedAEAD, error) {
 	cacheKey := cachedAEADKey{id: keyID, digest: sha256.Sum256(key)}
 	if cached, ok := c.values.Load(cacheKey); ok {
-		return cached.(cipher.AEAD), nil
+		return cached.(*cachedAEAD), nil
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -33,27 +45,35 @@ func (c *aeadCache) load(keyID string, key []byte) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, err
 	}
-	actual, _ := c.values.LoadOrStore(cacheKey, aead)
-	return actual.(cipher.AEAD), nil
+	actual, _ := c.values.LoadOrStore(cacheKey, &cachedAEAD{aead: aead})
+	return actual.(*cachedAEAD), nil
 }
 
 func (c *aeadCache) encrypt(keyID string, key, plaintext, aad []byte) ([]byte, error) {
-	aead, err := c.load(keyID, key)
+	entry, err := c.load(keyID, key)
 	if err != nil {
 		return nil, err
 	}
-	nonce := make([]byte, aead.NonceSize())
+	limit := c.limit
+	if limit == 0 {
+		limit = maxGCMEncryptions
+	}
+	if entry.count.Add(1) > limit {
+		return nil, ErrKeyUsageExceeded
+	}
+	nonce := make([]byte, entry.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
-	return aead.Seal(nonce, nonce, plaintext, aad), nil
+	return entry.aead.Seal(nonce, nonce, plaintext, aad), nil
 }
 
 func (c *aeadCache) decrypt(keyID string, key, ciphertext, aad []byte) ([]byte, error) {
-	aead, err := c.load(keyID, key)
+	entry, err := c.load(keyID, key)
 	if err != nil {
 		return nil, err
 	}
+	aead := entry.aead
 	if len(ciphertext) < aead.NonceSize() {
 		return nil, crypt.ErrCiphertextTooShort
 	}

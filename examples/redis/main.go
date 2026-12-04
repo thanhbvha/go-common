@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/thanhbvha/go-common/redis"
+	"github.com/thanhbvha/go-common/v2/redis"
 )
 
 func main() {
@@ -44,7 +44,7 @@ func RunSingleNodeExample() {
 	// Set the global default so other packages can use redis.Default()
 	redis.SetDefault(rdb)
 
-	// ALWAYS call Close() to cleanly shutdown the connection pool and health checks
+	// Call Close() to shut down the connection pool and health checks
 	defer redis.Close()
 	fmt.Println("✅ Connected successfully!")
 

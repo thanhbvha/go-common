@@ -11,10 +11,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gofiber/fiber/v2"
 	"github.com/labstack/echo/v4"
-	echoadapter "github.com/thanhbvha/go-common/graphql/adapter/echo"
-	fiberadapter "github.com/thanhbvha/go-common/graphql/adapter/fiber"
-	ginadapter "github.com/thanhbvha/go-common/graphql/adapter/gin"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
+	echoadapter "github.com/thanhbvha/go-common/v2/graphql/adapter/echo"
+	fiberadapter "github.com/thanhbvha/go-common/v2/graphql/adapter/fiber"
+	ginadapter "github.com/thanhbvha/go-common/v2/graphql/adapter/gin"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -121,5 +121,39 @@ func TestAdapterContextContract(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A ContextSetup that returns nil must fail the request with 500 and never
+// reach the core handler (gin/echo used to panic, fiber silently ignored it).
+func TestAdapterNilContextSetupFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("core reached with nil context") })
+	ginRouter := gin.New()
+	ginRouter.Any("/query", ginadapter.NewHandler(core, ginadapter.Config{
+		ContextSetup: func(context.Context, *gin.Context) context.Context { return nil },
+	}))
+	echoRouter := echo.New()
+	echoRouter.Any("/query", echoadapter.NewHandler(core, echoadapter.Config{
+		ContextSetup: func(context.Context, echo.Context) context.Context { return nil },
+	}))
+	for name, h := range map[string]http.Handler{"gin": ginRouter, "echo": echoRouter} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/query", nil))
+		if w.Code != 500 {
+			t.Errorf("%s: got %d, want 500", name, w.Code)
+		}
+	}
+	app := fiber.New()
+	app.All("/query", fiberadapter.NewHandler(core, fiberadapter.Config{
+		ContextSetup: func(context.Context, *fiber.Ctx) context.Context { return nil },
+	}))
+	res, err := app.Test(httptest.NewRequest("POST", "/query", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 500 {
+		t.Errorf("fiber: got %d, want 500", res.StatusCode)
 	}
 }

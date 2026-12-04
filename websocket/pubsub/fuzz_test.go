@@ -1,17 +1,15 @@
 package pubsub
 
 import (
-	stdjson "encoding/json"
+	"encoding/json"
 	"testing"
-
-	"github.com/goccy/go-json"
 )
 
 func FuzzCrossNodeMessageDecode(f *testing.F) {
 	f.Add([]byte(`{"id":"1","version":1,"type":"notification","node_id":"node"}`))
 	f.Add([]byte(`not-json`))
 	f.Fuzz(func(t *testing.T, payload []byte) {
-		if !stdjson.Valid(payload) {
+		if !json.Valid(payload) {
 			return
 		}
 		var message CrossNodeMessage

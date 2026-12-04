@@ -10,15 +10,15 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	kafkadriver "github.com/thanhbvha/go-common/eventbus/driver/kafka"
-	"github.com/thanhbvha/go-common/eventbus/driver/memory"
-	natsdriver "github.com/thanhbvha/go-common/eventbus/driver/nats"
-	redisdriver "github.com/thanhbvha/go-common/eventbus/driver/redis"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	commonkafka "github.com/thanhbvha/go-common/kafka"
-	commonnats "github.com/thanhbvha/go-common/nats"
-	commonredis "github.com/thanhbvha/go-common/redis"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	kafkadriver "github.com/thanhbvha/go-common/v2/eventbus/driver/kafka"
+	"github.com/thanhbvha/go-common/v2/eventbus/driver/memory"
+	natsdriver "github.com/thanhbvha/go-common/v2/eventbus/driver/nats"
+	redisdriver "github.com/thanhbvha/go-common/v2/eventbus/driver/redis"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	commonkafka "github.com/thanhbvha/go-common/v2/kafka"
+	commonnats "github.com/thanhbvha/go-common/v2/nats"
+	commonredis "github.com/thanhbvha/go-common/v2/redis"
 )
 
 type Runtime struct {
@@ -131,7 +131,33 @@ func NewBus(cfg Config, rt *Runtime, logger *Logger, metrics eventbus.Metrics, t
 	busCfg.Logger = logger
 	busCfg.Metrics = metrics
 	busCfg.Tracer = tracer
+	if cfg.Profile == eventbus.ProfileProduction {
+		applyProductionProfile(&busCfg)
+	}
 	return eventbus.Open(busCfg, eventbus.WithTransport(rt.Transport))
+}
+
+// applyProductionProfile shows the settings the production profile requires.
+// The demo runs against single-node local brokers, so the driver rules that
+// need a cluster are accepted explicitly, each with its reason. A real
+// deployment sets the topology options instead (Kafka RF>=3, NATS replicas>=3
+// and WithMaxAge, Redis WithMaxReadyEntries/WithMaxDLQEntries) and keeps no
+// exceptions.
+func applyProductionProfile(cfg *eventbus.Config) {
+	cfg.Profile = eventbus.ProfileProduction
+	cfg.MaxTopologies, cfg.MaxSubscribers = 10, 10
+	cfg.MaxInflightBytes = 256 << 20
+	cfg.ShutdownTimeout = 30 * time.Second
+	cfg.SettleRetries = 2
+	const local = "single-node local demo broker"
+	cfg.ProfileExceptions = map[string]string{
+		"memory.not_durable":       "in-process demo",
+		"kafka.replication_factor": local,
+		"nats.replicas":            local,
+		"nats.maxage":              "demo data is disposable",
+		"redis.max_ready_entries":  "demo data is disposable",
+		"redis.max_dlq_entries":    "demo data is disposable",
+	}
 }
 
 func TopologyOptions(driver string) []eventbus.TopologyOption {
@@ -166,10 +192,7 @@ func EventTopologyOptions(driver string) []eventbus.TopologyOption {
 }
 
 func SupportsDedupe(tr transport.Transport) bool {
-	if _, ok := tr.(transport.TopologyDeduper); ok {
-		return true
-	}
-	_, ok := tr.(transport.Deduper)
+	_, ok := tr.(transport.PublicationDeduperWithResult)
 	return ok
 }
 

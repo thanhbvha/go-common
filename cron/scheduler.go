@@ -8,13 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
+
+	"github.com/thanhbvha/go-common/v2/recovery"
 )
 
 // ErrStopped is returned when registering work after Shutdown.
@@ -159,11 +160,17 @@ func (s *Scheduler) register(name, spec string, run func(time.Time)) (cron.Entry
 	if _, exists := s.names[name]; exists {
 		return 0, fmt.Errorf("cron: duplicate job name %q", name)
 	}
-	job := &scheduledJob{schedule: schedule, due: make(chan time.Time, 1), run: run}
+	// Next blocks the engine loop only if a dispatched job goroutine is starved
+	// for more than dueBuffer schedule periods.
+	job := &scheduledJob{schedule: schedule, due: make(chan time.Time, dueBuffer), run: run}
 	id := s.cron.Schedule(job, job)
 	s.names[name] = struct{}{}
 	return id, nil
 }
+
+// dueBuffer is how many dispatched-but-not-yet-started occurrences one job can
+// hold before the engine loop blocks.
+const dueBuffer = 64
 
 // scheduledJob passes the actual due time, rather than the goroutine's wall
 // clock, to the callback. In robfig v3 each dispatch is followed by Next. A
@@ -188,9 +195,11 @@ func (s *Scheduler) execute(name string, at time.Time, run func(*Result)) {
 	r := Result{JobName: name, ScheduledAt: at, StartedAt: time.Now(), Status: "success"}
 	defer func() {
 		if p := recover(); p != nil {
+			// Bounded message and stack: a panic value may carry arbitrary data.
+			report := recovery.Capture(p)
 			r.Status = "panic"
-			r.Err = fmt.Errorf("panic: %v", p)
-			s.logger.Error("cron job panic", "job", name, "error", r.Err, "stack", string(debug.Stack()))
+			r.Err = fmt.Errorf("panic: %s", report.Message)
+			s.logger.Error("cron job panic", "job", name, "type", report.Type, "error", r.Err, "origin", report.Origin, "stack", report.Stack)
 		}
 		r.Duration = time.Since(r.StartedAt)
 		if r.Status == "success" && r.Err != nil {
@@ -209,7 +218,7 @@ func (s *Scheduler) execute(name string, at time.Time, run func(*Result)) {
 			func() {
 				defer func() {
 					if p := recover(); p != nil {
-						s.logger.Error("cron observer panic", "panic", p)
+						s.logger.Error("cron observer panic", "panic", recovery.Capture(p).Message)
 					}
 				}()
 				s.observer(r)
@@ -232,9 +241,7 @@ func ExecutionFromContext(ctx context.Context) (Execution, bool) {
 	return execution, ok
 }
 func executionContext(parent context.Context, name string, at time.Time, timeout time.Duration) (context.Context, context.CancelFunc) {
-	return jobContext(context.WithValue(parent, executionKey{}, Execution{JobName: name, ScheduledAt: at}), timeout)
-}
-func jobContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	parent = context.WithValue(parent, executionKey{}, Execution{JobName: name, ScheduledAt: at})
 	if timeout > 0 {
 		return context.WithTimeout(parent, timeout)
 	}

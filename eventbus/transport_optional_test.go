@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/thanhbvha/go-common/eventbus/driver/memory"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/driver/memory"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 var _ transport.Transport = (*benchmarkTransport)(nil)
@@ -32,11 +32,8 @@ func TestUnsupportedOptionalTransportOperations(t *testing.T) {
 
 func TestMemoryAdvertisesOnlyImplementedOptionalInterfaces(t *testing.T) {
 	backend := memory.New()
-	if _, ok := backend.(transport.Deduper); !ok {
-		t.Fatal("memory transport does not advertise Deduper")
-	}
-	if _, ok := backend.(transport.PublicationDeduper); !ok {
-		t.Fatal("memory transport does not advertise PublicationDeduper")
+	if _, ok := backend.(transport.PublicationDeduperWithResult); !ok {
+		t.Fatal("memory transport does not advertise PublicationDeduperWithResult")
 	}
 	if _, ok := backend.(transport.DLQAdmin); !ok {
 		t.Fatal("memory transport does not advertise DLQAdmin")

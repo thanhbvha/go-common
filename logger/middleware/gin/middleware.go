@@ -5,9 +5,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/thanhbvha/go-common/internal/httpkit"
-	"github.com/thanhbvha/go-common/logger"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/internal/httpkit"
+	"github.com/thanhbvha/go-common/v2/logger"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
 )
 
 // Middleware creates a custom request logging middleware for Gin
@@ -27,19 +27,11 @@ func Middleware() gin.HandlerFunc {
 
 		duration := time.Since(start)
 
-		// Get Request ID from Header or context keys
-		requestID := c.GetHeader("X-Request-ID")
+		// Prefer the ID validated by RequestIDMiddleware; the raw header is untrusted.
+		requestID := c.GetString("request_id")
 		if requestID == "" {
-			if id, exists := c.Get("request_id"); exists {
-				if idStr, ok := id.(string); ok {
-					requestID = idStr
-				}
-			}
+			requestID = c.GetHeader(httpkit.RequestIDHeader)
 		}
-
-		// Get request & response body safely (Empty by default to save memory)
-		reqBody := []byte{}
-		respBody := []byte{}
 
 		// Initialize Entry
 		entry := logger.LogEntry{
@@ -52,8 +44,8 @@ func Middleware() gin.HandlerFunc {
 			IP:        c.ClientIP(),
 			ServerIP:  logger.LocalServerIP,
 			UserAgent: c.Request.UserAgent(),
-			Request:   logger.SafeStringBytes(reqBody, 1024),
-			Response:  logger.SafeStringBytes(respBody, 2048),
+			Request:   "",
+			Response:  "",
 		}
 
 		// Log via the core logger library
@@ -69,11 +61,11 @@ func Middleware() gin.HandlerFunc {
 // RequestIDMiddleware adds a unique X-Request-ID to each request in Gin
 func RequestIDMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		requestID := httpkit.RequestID(c.GetHeader("X-Request-ID"))
+		requestID := httpkit.RequestID(c.GetHeader(httpkit.RequestIDHeader))
 
 		c.Set("request_id", requestID)
 		c.Request = c.Request.WithContext(ctxkey.SetRequestID(c.Request.Context(), requestID))
-		c.Writer.Header().Set("X-Request-ID", requestID)
+		c.Writer.Header().Set(httpkit.RequestIDHeader, requestID)
 
 		c.Next()
 	}

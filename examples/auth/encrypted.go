@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/thanhbvha/go-common/auth"
-	nethttpauth "github.com/thanhbvha/go-common/auth/middleware/nethttp"
+	"github.com/thanhbvha/go-common/v2/auth"
+	nethttpauth "github.com/thanhbvha/go-common/v2/auth/middleware/nethttp"
 )
 
 const sessionCookieName = "auth_example_session"
@@ -34,7 +34,12 @@ func runEncryptedDemo() error {
 	if err != nil {
 		return fmt.Errorf("configure encrypted manager: %w", err)
 	}
+	server := &http.Server{Addr: address, Handler: newEncryptedHandler(manager), ReadHeaderTimeout: 5 * time.Second}
+	runHTTPServer("encrypted net/http", server)
+	return nil
+}
 
+func newEncryptedHandler(manager *auth.EncryptedManager) http.Handler {
 	aadExtractor := func(r *http.Request) []byte {
 		cookie, err := r.Cookie(sessionCookieName)
 		if err != nil {
@@ -49,6 +54,11 @@ func runEncryptedDemo() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		user, ok := demoUser(r.URL.Query().Get("user"))
+		if !ok {
+			http.Error(w, "Unknown demo user", http.StatusUnauthorized)
+			return
+		}
 		sessionID, err := randomID()
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -59,9 +69,7 @@ func runEncryptedDemo() error {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
-		token, err := manager.GenerateTokenContext(r.Context(), auth.UserInfo{
-			ID: "encrypted-user", Role: "admin", Email: "encrypted@example.com",
-		}, 15*time.Minute, aad)
+		token, err := manager.GenerateTokenContext(r.Context(), user, 15*time.Minute, aad)
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
@@ -79,8 +87,8 @@ func runEncryptedDemo() error {
 		})
 	})
 
-	protected := nethttpauth.EncryptedMiddleware(manager, aadExtractor)
-	mux.Handle("GET /api/profile", protected(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	authenticate := nethttpauth.EncryptedMiddleware(manager, aadExtractor)
+	profile := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, ok := userFromContext(r.Context())
 		if !ok {
 			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
@@ -94,11 +102,10 @@ func runEncryptedDemo() error {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"user": user, "claims": claims, "encrypted": true, "stack": "net/http",
 		})
-	})))
-
-	server := &http.Server{Addr: address, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	runHTTPServer("encrypted net/http", server)
-	return nil
+	})
+	mux.Handle("GET /api/profile", authenticate(profile))
+	mux.Handle("GET /api/admin", authenticate(nethttpauth.RequireRole("admin")(profile)))
+	return mux
 }
 
 func encryptedAAD(sessionID string) ([]byte, error) {

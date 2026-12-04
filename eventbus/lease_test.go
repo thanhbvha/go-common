@@ -6,7 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type leaseTestDelivery struct {
@@ -107,7 +107,7 @@ func TestHeartbeatPanicPreventsSettlement(t *testing.T) {
 				panicAt:           panicAt,
 			}
 			canceled := false
-			d := withSessionCancel(base, func() { canceled = true })
+			d := withSessionFailure(base, func(error) { canceled = true })
 			called := false
 			e.processDelivery(TaskTopology, "lease", "", func(ctx context.Context, _ Job) error {
 				called = true
@@ -129,7 +129,7 @@ func TestHeartbeatPanicPreventsSettlement(t *testing.T) {
 
 func TestSessionWrapperPreservesLeaseCapability(t *testing.T) {
 	lease := &leaseTestDelivery{failAt: 10}
-	wrapped := withSessionCancel(lease, func() {})
+	wrapped := withSessionFailure(lease, func(error) {})
 	got, ok := wrapped.(transport.LeaseDelivery)
 	if !ok {
 		t.Fatal("lease capability was stripped")
@@ -137,8 +137,45 @@ func TestSessionWrapperPreservesLeaseCapability(t *testing.T) {
 	if got.HeartbeatInterval() != lease.HeartbeatInterval() {
 		t.Fatalf("heartbeat interval = %v", got.HeartbeatInterval())
 	}
-	plain := withSessionCancel(&metadataDelivery{}, func() {})
+	plain := withSessionFailure(&metadataDelivery{}, func(error) {})
 	if _, ok := plain.(transport.LeaseDelivery); ok {
 		t.Fatal("plain delivery gained lease capability")
+	}
+}
+
+func TestLeaseDeliveryHandlerResultAfterDeadline(t *testing.T) {
+	tests := []struct {
+		name   string
+		result func() error
+		want   transport.DecisionKind
+		code   string
+	}{
+		{"nil retries as timeout", func() error { return nil }, transport.DecisionRetry, "handler_returned_after_deadline"},
+		{"skip acks", func() error { return MarkSkip("done") }, transport.DecisionAck, ""},
+		{"permanent goes to DLQ", func() error { return MarkPermanent(context.Canceled) }, transport.DecisionDeadLetter, "permanent_error"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.ProcessTimeout = 30 * time.Millisecond
+				cfg.RetryPolicy = ConstantBackoff{}
+				e := newEngine(cfg, nil, NewCodec(nil))
+				defer e.cancel()
+				defer e.workerCancel()
+				payload, _, err := e.codec.EncodeTopology(TaskTopology, "lease", 1, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := &leaseTestDelivery{metadataDelivery: metadataDelivery{message: transport.Message{Payload: payload}}, failAt: 1000}
+				e.processDelivery(TaskTopology, "lease", "", func(ctx context.Context, _ Job) error {
+					<-ctx.Done()
+					return tt.result()
+				}, d, 0)
+				if d.decision.Kind != tt.want || (tt.want != transport.DecisionAck && d.decision.ErrorCode != tt.code) {
+					t.Fatalf("decision/code = %s/%q, want %s/%q", d.decision.Kind, d.decision.ErrorCode, tt.want, tt.code)
+				}
+			})
+		})
 	}
 }

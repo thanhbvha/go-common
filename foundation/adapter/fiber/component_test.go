@@ -10,8 +10,9 @@ import (
 	"time"
 
 	fiberframework "github.com/gofiber/fiber/v2"
-	"github.com/thanhbvha/go-common/foundation"
-	"github.com/thanhbvha/go-common/foundation/adapter/fiber"
+	"github.com/thanhbvha/go-common/v2/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation/adapter/fiber"
+	"github.com/thanhbvha/go-common/v2/foundation/internal/listen/listentest"
 )
 
 func TestComponentServesAndStops(t *testing.T) {
@@ -118,4 +119,71 @@ func availableAddress(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return address
+}
+
+func TestRunReportsServeFailureAfterCancel(t *testing.T) {
+	failure := errors.New("accept failed")
+	release := listentest.FailAccept(t, failure)
+	app := fiberframework.New(fiberframework.Config{DisableStartupMessage: true, ReadTimeout: time.Second})
+	component := fiber.Component("fiber", availableAddress(t), app)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := component.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- component.Run(ctx) }()
+	cancel()
+	release()
+	select {
+	case err := <-done:
+		if !errors.Is(err, failure) {
+			t.Fatalf("real Serve failure was swallowed after cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	_ = component.Stop(t.Context())
+}
+
+func TestStopForcesClosedConnectionsAtDeadline(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	app := fiberframework.New(fiberframework.Config{DisableStartupMessage: true, ReadTimeout: time.Second})
+	app.Get("/", func(c *fiberframework.Ctx) error {
+		close(entered)
+		<-release // a handler that ignores cancellation
+		return c.SendString("late")
+	})
+	address := availableAddress(t)
+	component := fiber.Component("fiber", address, app)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := component.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = component.Run(ctx) }()
+	clientDone := make(chan error, 1)
+	go func() {
+		response, err := http.Get("http://" + address)
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		clientDone <- err
+	}()
+	<-entered
+	stopCtx, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer stop()
+	if err := component.Stop(stopCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline error lost: %v", err)
+	}
+	select {
+	case err := <-clientDone:
+		if err == nil {
+			t.Fatal("expected the in-flight request to be cut off")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection still open after the shutdown deadline")
+	}
 }

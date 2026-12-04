@@ -9,13 +9,14 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/thanhbvha/go-common/internal/httpkit"
-	"github.com/thanhbvha/go-common/logger"
-	panicrecovery "github.com/thanhbvha/go-common/recovery"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/websocket/core"
-	"github.com/thanhbvha/go-common/websocket/internal/wsrecovery"
-	"github.com/thanhbvha/go-common/websocket/limiter"
+	"github.com/thanhbvha/go-common/v2/internal/httpkit"
+	"github.com/thanhbvha/go-common/v2/logger"
+	panicrecovery "github.com/thanhbvha/go-common/v2/recovery"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/websocket/adapter/internal/wshttp"
+	"github.com/thanhbvha/go-common/v2/websocket/core"
+	"github.com/thanhbvha/go-common/v2/websocket/internal/wsrecovery"
+	"github.com/thanhbvha/go-common/v2/websocket/limiter"
 )
 
 // Config holds configuration for the standard net/http WebSocket adapter.
@@ -28,8 +29,13 @@ type Config struct {
 	AuthenticateIdentity func(*http.Request) (core.Identity, error)
 	// Upgrader controls the WebSocket handshake. The default enforces same-origin.
 	Upgrader *websocket.Upgrader
-	// RateLimiter limits connection upgrade attempts.
-	RateLimiter *limiter.RateLimiter
+	// AdminToken guards HandleStats and HandleShardManagement with
+	// "Authorization: Bearer <token>". Empty means those endpoints always answer
+	// 401, so they are closed until the application opts in.
+	AdminToken string
+	// IPRateLimiter limits upgrade attempts per direct peer IP before the
+	// request is authenticated. The default allows wshttp.DefaultIPRate/Burst.
+	IPRateLimiter *limiter.KeyedRateLimiter
 	// ConnectionLimiter limits concurrent connections per direct peer IP.
 	ConnectionLimiter *limiter.ConnectionLimiter
 	// ConnectionKey resolves the key used for concurrent connection limits and
@@ -41,6 +47,7 @@ type Config struct {
 type Handler struct {
 	config  Config
 	manager *core.Manager
+	gate    wshttp.Gate
 }
 
 // NewHandler creates a standard-library WebSocket handler. Cross-origin use
@@ -61,27 +68,25 @@ func NewHandler(customConfig ...Config) *Handler {
 			WriteBufferSize: 1024,
 		}
 	}
-	if config.RateLimiter == nil {
-		config.RateLimiter = limiter.GetGlobalRateLimiter()
-	}
 	if config.ConnectionLimiter == nil {
-		config.ConnectionLimiter = limiter.GetGlobalConnectionLimiter()
+		config.ConnectionLimiter = limiter.NewConnectionLimiter(100)
 	}
 	if config.ConnectionKey == nil {
 		config.ConnectionKey = func(r *http.Request, _ string) string { return httpkit.ClientIP(r) }
 	}
 
 	if config.Manager == nil {
-		config.Manager = core.GetGlobalManager()
+		config.Manager = core.NewManager()
 	}
-	return &Handler{config: config, manager: config.Manager}
+	return &Handler{config: config, manager: config.Manager, gate: wshttp.NewGate(config.Manager, config.IPRateLimiter)}
 }
 
 // HandleUpgrade authenticates, limits, and upgrades an HTTP request before
 // registering the connection with the core manager.
 func (h *Handler) HandleUpgrade(w http.ResponseWriter, r *http.Request) {
-	if !h.manager.IsAcceptingConnections() {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service draining"})
+	if denial := h.gate.Admit(httpkit.ClientIP(r)); denial != nil {
+		w.Header().Set("Retry-After", denial.RetryAfterHeader())
+		writeJSON(w, denial.Status, map[string]string{"error": denial.Message})
 		return
 	}
 	if !websocket.IsWebSocketUpgrade(r) {
@@ -103,12 +108,13 @@ func (h *Handler) HandleUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := identity.UserID
 
-	clientIP := h.config.ConnectionKey(r, userID)
-	if !h.config.RateLimiter.Allow() {
-		logger.WarnAsync("Connection upgrade rejected due to rate limiting", "clientIP", clientIP, "userID", userID)
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+	if denial := h.gate.AdmitIdentity(identity); denial != nil {
+		w.Header().Set("Retry-After", denial.RetryAfterHeader())
+		writeJSON(w, denial.Status, map[string]string{"error": denial.Message})
 		return
 	}
+
+	clientIP := h.config.ConnectionKey(r, userID)
 	if !h.config.ConnectionLimiter.CanConnect(clientIP) {
 		logger.WarnAsync("Connection upgrade rejected due to key connection limit", "clientIP", clientIP, "userID", userID)
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "connection limit exceeded"})
@@ -133,7 +139,7 @@ func getRequestID(r *http.Request) string {
 	if requestID, ok := ctxkey.GetRequestID(r.Context()); ok {
 		return requestID
 	}
-	return r.Header.Get("X-Request-ID")
+	return r.Header.Get(httpkit.RequestIDHeader)
 }
 
 func (h *Handler) handleConnection(conn core.Conn, identity core.Identity, clientIP, requestID string) {
@@ -154,7 +160,11 @@ func (h *Handler) handleConnection(conn core.Conn, identity core.Identity, clien
 }
 
 // HandleStats returns manager, limiter, and pubsub runtime statistics.
-func (h *Handler) HandleStats(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) HandleStats(w http.ResponseWriter, r *http.Request) {
+	if !h.adminAllowed(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"manager":     h.manager.GetStats(),
 		"rateLimiter": h.config.ConnectionLimiter.GetStats(),
@@ -165,6 +175,10 @@ func (h *Handler) HandleStats(w http.ResponseWriter, _ *http.Request) {
 
 // HandleShardManagement returns statistics for a requested shard.
 func (h *Handler) HandleShardManagement(w http.ResponseWriter, r *http.Request) {
+	if !h.adminAllowed(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
 	shardID := r.URL.Query().Get("shard")
 	if shardID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "shard ID required"})
@@ -179,14 +193,24 @@ func (h *Handler) HandleShardManagement(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "shard not found"})
 }
 
-// HandleHealthCheck reports manager and cluster node health metadata.
-func (h *Handler) HandleHealthCheck(w http.ResponseWriter, _ *http.Request) {
-	readiness := h.manager.Readiness()
-	status := http.StatusOK
-	if !readiness.Ready {
-		status = http.StatusServiceUnavailable
-	}
-	writeJSON(w, status, map[string]any{"status": map[bool]string{true: "ready", false: "not_ready"}[readiness.Ready], "checks": readiness})
+// HandleLive is the liveness probe: 200 whenever the process can answer. It
+// never consults the manager or a broker, so a broker outage or a draining node
+// does not get a healthy process restarted. Mount it at /livez.
+func (h *Handler) HandleLive(w http.ResponseWriter, _ *http.Request) {
+	status, body := wshttp.LiveStatus()
+	writeJSON(w, status, body)
+}
+
+// HandleReady is the readiness probe: 200 only while this node should receive
+// new connections, otherwise 503. Mount it at /readyz. It reveals internal state
+// (broker and executor status), so serve it on an internal listener.
+func (h *Handler) HandleReady(w http.ResponseWriter, _ *http.Request) {
+	status, body := wshttp.ReadyStatus(h.manager.Readiness())
+	writeJSON(w, status, body)
+}
+
+func (h *Handler) adminAllowed(r *http.Request) bool {
+	return wshttp.AdminAllowed(r.Header.Get("Authorization"), h.config.AdminToken)
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, payload any) {

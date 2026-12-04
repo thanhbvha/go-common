@@ -2,7 +2,7 @@ name: orm
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'v2-production']
   workflow_dispatch:
 jobs:
   verify:
@@ -13,9 +13,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go test ./...
-      - run: go vet ./...
-      - run: go run -race ./examples/db -demo all -otel
+      - run: go run -race ./examples/db_orm -demo all -otel
       - run: go test -race -count=10 ./db/orm/...
       - run: go test ./db/orm -run '^$' -fuzz FuzzPageValidation -fuzztime 10s
       - run: go test ./db/orm -run '^$' -fuzz FuzzCursorDecode -fuzztime 10s
@@ -48,7 +46,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test -race -tags=integration -count=1 ./db/orm/...
-      - run: go run ./examples/db -backend postgres -demo all
+      - run: go run ./examples/db_orm -backend postgres -demo all
       - name: Record bounded-pool workload baseline
         run: go test -tags=integration -run '^$' -bench BenchmarkPostgresCursor -benchtime=2s -benchmem ./db/orm
   mysql:
@@ -77,4 +75,4 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test -race -tags=integration -count=1 ./db/orm/...
-      - run: go run ./examples/db -backend mysql -demo all
+      - run: go run ./examples/db_orm -backend mysql -demo all

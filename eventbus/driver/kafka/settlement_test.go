@@ -10,9 +10,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/goccy/go-json"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	commonkafka "github.com/thanhbvha/go-common/kafka"
+	"encoding/json"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	commonkafka "github.com/thanhbvha/go-common/v2/kafka"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -40,7 +40,7 @@ func settlementDecision(kind transport.DecisionKind) transport.Decision {
 }
 
 func TestKafkaSettlementPublishBeforeCommit(t *testing.T) {
-	// DS-40..44: no source commit before confirmed destination production;
+	// No source commit before confirmed destination production;
 	// errors reopen the guard, and only confirmed commits complete settlement.
 	for _, kind := range []transport.DecisionKind{transport.DecisionRetry, transport.DecisionDeadLetter} {
 		for _, failure := range []string{"none", "produce", "commit", "ambiguous produce"} {
@@ -291,7 +291,7 @@ func TestKafkaSettlementRejectsUnsafeProducer(t *testing.T) {
 }
 
 func TestKafkaFailedTransferBlocksHigherCommit(t *testing.T) {
-	// DS-41/51: even a successful later handler cannot skip a failed transfer.
+	// Even a successful later handler cannot skip a failed transfer.
 	for _, kind := range []transport.DecisionKind{transport.DecisionRetry, transport.DecisionDeadLetter} {
 		t.Run(fmt.Sprint(kind), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

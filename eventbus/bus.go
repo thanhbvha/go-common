@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/thanhbvha/go-common/eventbus/registry"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/registry"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 // CapabilityProvider optionally exposes a bus transport's guarantees without
@@ -21,8 +21,9 @@ func (b *bus) Capabilities() (transport.Capabilities, error) {
 	})
 }
 
-// Bus represents the public interface for the event bus.
-type Bus interface {
+// Registrar declares topologies and attaches handlers. Application code that
+// only wires handlers can accept this narrower interface.
+type Registrar interface {
 	// DeclareTask declares a competing-consumer task topology. Producer-only
 	// applications can enqueue after declaration without registering a handler.
 	DeclareTask(name string, opts ...TaskOption) error
@@ -34,6 +35,32 @@ type Bus interface {
 	// without any local subscribers.
 	DeclareEvent(name string, opts ...EventOption) error
 
+	// Subscribe registers a handler for an event in a fan-out setup. For
+	// compatibility it implicitly declares an undeclared event; new code should
+	// call DeclareEvent first.
+	Subscribe(eventName, handlerName string, handler Handler, opts ...SubscriberOption) error
+}
+
+// Publisher publishes tasks and events. Code that only produces messages can
+// accept this narrower interface.
+type Publisher interface {
+	// Enqueue adds a job to the queue.
+	Enqueue(ctx context.Context, jobType string, payload any, opts ...JobOption) error
+	EnqueueWithResult(ctx context.Context, jobType string, payload any, opts ...JobOption) (PublicationResult, error)
+
+	// EnqueueBatch publishes tasks in input order. It is bounded and non-atomic:
+	// on failure, earlier items may already be durable and later items are not
+	// attempted. BatchError identifies the failed index.
+	EnqueueBatch(ctx context.Context, jobType string, jobs []BatchJob) error
+	EnqueueBatchWithResult(ctx context.Context, jobType string, jobs []BatchJob) (BatchPublicationResult, error)
+
+	// Publish publishes an event to its independent subscriber groups.
+	Publish(ctx context.Context, eventName string, payload any, opts ...JobOption) error
+	PublishWithResult(ctx context.Context, eventName string, payload any, opts ...JobOption) (PublicationResult, error)
+}
+
+// Lifecycle controls startup, shutdown, health and local intake.
+type Lifecycle interface {
 	// Start provisions all declared topologies before starting consumers. A
 	// provisioning failure can be retried. The context bounds startup only.
 	// Concurrent starts return ErrAlreadyStarted; shutdown makes Start return
@@ -54,32 +81,6 @@ type Bus interface {
 	// each caller can bound its own wait with ctx.
 	Close(ctx context.Context) error
 
-	// Enqueue adds a job to the queue.
-	Enqueue(ctx context.Context, jobType string, payload any, opts ...JobOption) error
-	EnqueueWithResult(ctx context.Context, jobType string, payload any, opts ...JobOption) (PublicationResult, error)
-
-	// EnqueueBatch publishes tasks in input order. It is bounded and non-atomic:
-	// on failure, earlier items may already be durable and later items are not
-	// attempted. BatchError identifies the failed index.
-	EnqueueBatch(ctx context.Context, jobType string, jobs []BatchJob) error
-	EnqueueBatchWithResult(ctx context.Context, jobType string, jobs []BatchJob) (BatchPublicationResult, error)
-
-	// Publish publishes an event to its independent subscriber groups.
-	Publish(ctx context.Context, eventName string, payload any, opts ...JobOption) error
-	PublishWithResult(ctx context.Context, eventName string, payload any, opts ...JobOption) (PublicationResult, error)
-
-	// Subscribe registers a handler for an event in a fan-out setup. For
-	// compatibility it implicitly declares an undeclared event; new code should
-	// call DeclareEvent first.
-	Subscribe(eventName, handlerName string, handler Handler, opts ...SubscriberOption) error
-
-	TopologyStats(ctx context.Context, topology TopologyRef) (transport.TopologyStats, error)
-	SubscriberStats(ctx context.Context, event, subscriber string) (transport.TopologyStats, error)
-	ListDeadLetters(ctx context.Context, topology TopologyRef, cursor string, limit int) (transport.DLQPage, error)
-	CountDeadLetters(ctx context.Context, topology TopologyRef) (int64, error)
-	RequeueDeadLetters(ctx context.Context, topology TopologyRef, ids []string) error
-	PurgeDeadLetters(ctx context.Context, topology TopologyRef) error
-
 	// Ping checks the health of the underlying transport.
 	Ping(ctx context.Context) error
 
@@ -93,6 +94,28 @@ type Bus interface {
 	// DrainTopology pauses local intake and waits for all accepted deliveries
 	// for that topology to finish. It does not close the bus or transport.
 	DrainTopology(ctx context.Context, name string) error
+}
+
+// Admin exposes stats and dead-letter operations.
+type Admin interface {
+	TopologyStats(ctx context.Context, topology TopologyRef) (transport.TopologyStats, error)
+	SubscriberStats(ctx context.Context, event, subscriber string) (transport.TopologyStats, error)
+	ListDeadLetters(ctx context.Context, topology TopologyRef, cursor string, limit int) (transport.DLQPage, error)
+	CountDeadLetters(ctx context.Context, topology TopologyRef) (int64, error)
+	RequeueDeadLetters(ctx context.Context, topology TopologyRef, ids []string) error
+	// PurgeDeadLetters deletes every dead letter without confirmation.
+	//
+	// Deprecated: use PurgeDeadLettersConfirmedOf.
+	PurgeDeadLetters(ctx context.Context, topology TopologyRef) error
+}
+
+// Bus represents the public interface for the event bus. It is the union of
+// Registrar, Publisher, Lifecycle and Admin; its method set is unchanged.
+type Bus interface {
+	Registrar
+	Publisher
+	Lifecycle
+	Admin
 }
 
 type bus struct {
@@ -219,13 +242,123 @@ func (b *bus) Ping(ctx context.Context) error {
 }
 
 func (b *bus) Pause(ctx context.Context, name string) error {
-	return b.engine.Pause(ctx, name)
+	return b.adminAction(ctx, AdminOpPause, b.refByName(name), 0, func() error { return b.engine.Pause(ctx, name) })
 }
 
 func (b *bus) Resume(ctx context.Context, name string) error {
-	return b.engine.Resume(ctx, name)
+	return b.adminAction(ctx, AdminOpResume, b.refByName(name), 0, func() error { return b.engine.Resume(ctx, name) })
 }
 
 func (b *bus) DrainTopology(ctx context.Context, name string) error {
-	return b.engine.DrainTopology(ctx, name)
+	return b.adminAction(ctx, AdminOpDrainTopology, b.refByName(name), 0, func() error { return b.engine.DrainTopology(ctx, name) })
+}
+
+// Status implements HealthReporter. It returns a snapshot of every registered
+// consumer goroutine. The bus must be started; before Start the slice is empty.
+func (b *bus) Status(_ context.Context) ([]ConsumerStatus, error) {
+	entries := b.engine.csStore.all()
+	out := make([]ConsumerStatus, len(entries))
+	abandoned := int(b.engine.abandonedActive.Load())
+	for i, e := range entries {
+		out[i] = e.snapshot(abandoned)
+	}
+	return out, nil
+}
+
+// Ready implements HealthReporter. It returns nil when every consumer goroutine
+// is in running or paused state; otherwise ErrBusDegraded.
+func (b *bus) Ready(_ context.Context) error {
+	for _, e := range b.engine.csStore.all() {
+		e.mu.Lock()
+		s := e.state
+		e.mu.Unlock()
+		switch s {
+		case ConsumerStoppedPanicStorm, ConsumerStopped:
+			return fmt.Errorf("%w: consumer %s/%s is %s", ErrBusDegraded, e.name, e.group, s)
+		case ConsumerReconnecting:
+			return fmt.Errorf("%w: consumer %s/%s is reconnecting", ErrBusDegraded, e.name, e.group)
+		}
+	}
+	return nil
+}
+
+// RestartConsumer manually restarts a consumer that is in stopped_panic_storm state.
+// It is not part of the Bus interface; use type assertion or RestartConsumerOf.
+func (b *bus) RestartConsumer(ctx context.Context, ref TopologyRef, group string) error {
+	return b.adminAction(ctx, AdminOpRestartConsumer, ref, 0, func() error { return b.restartConsumer(ref, group) })
+}
+
+func (b *bus) restartConsumer(ref TopologyRef, group string) error {
+	key := consumerKey{kind: ref.Kind, name: ref.Name, group: group}
+	cs := b.engine.csStore.get(key)
+	if cs == nil {
+		return fmt.Errorf("eventbus: RestartConsumer: no consumer for %s/%s/%s", ref.Kind, ref.Name, group)
+	}
+	cs.mu.Lock()
+	s := cs.state
+	cs.mu.Unlock()
+	if s != ConsumerStoppedPanicStorm {
+		return fmt.Errorf("eventbus: RestartConsumer: consumer %s/%s is %s, not stopped_panic_storm", ref.Name, group, s)
+	}
+	select {
+	case cs.restartCh <- struct{}{}:
+	default:
+		// already signaled
+	}
+	return nil
+}
+
+// ResetDegraded clears the degraded flag set by infrastructure panics or
+// abandoned-handler threshold. It is not part of the Bus interface.
+func (b *bus) ResetDegraded(ctx context.Context) error {
+	return b.adminAction(ctx, AdminOpResetDegraded, TopologyRef{}, 0, func() error {
+		b.engine.degraded.Store(false)
+		return nil
+	})
+}
+
+// RestartConsumerOf calls RestartConsumer on b if it supports the method;
+// otherwise returns ErrNotSupported.
+func RestartConsumerOf(b Bus, ctx context.Context, ref TopologyRef, group string) error {
+	type restarter interface {
+		RestartConsumer(ctx context.Context, ref TopologyRef, group string) error
+	}
+	r, ok := b.(restarter)
+	if !ok {
+		return ErrNotSupported
+	}
+	return r.RestartConsumer(ctx, ref, group)
+}
+
+// StartReady calls Start and then blocks until every registered consumer has
+// reached ConsumerRunning at least once, or ctx is cancelled.
+// If any consumer stops before reaching running, it returns ErrBusDegraded.
+// It is not part of the Bus interface; use StartReadyOf for type-safe access.
+func (b *bus) StartReady(ctx context.Context) error {
+	if err := b.engine.Start(ctx); err != nil {
+		return err
+	}
+	for _, e := range b.engine.csStore.all() {
+		select {
+		case <-e.readyCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// Confirm all consumers are healthy; a consumer that stopped before
+	// reaching running will have closed readyCh but will show as stopped.
+	return b.Ready(ctx)
+}
+
+// StartReadyOf calls StartReady on b if it implements the method;
+// otherwise returns ErrNotSupported.
+func StartReadyOf(b Bus, ctx context.Context) error {
+	type readyStarter interface {
+		StartReady(ctx context.Context) error
+	}
+	rs, ok := b.(readyStarter)
+	if !ok {
+		return ErrNotSupported
+	}
+	return rs.StartReady(ctx)
 }

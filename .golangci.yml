@@ -1,0 +1,43 @@
+version: "2"
+
+# Scope is limited to ./eventbus/...
+# CI and .github/scripts/check-quality.sh pass that path explicitly.
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - gocritic
+  exclusions:
+    rules:
+      # Known debt at the time the linter was introduced. Each rule is scoped
+      # to the exact files that triggered it so NEW findings still fail CI.
+      # Remove a rule when its findings are fixed.
+
+      # Tests: unchecked Close/Stop/Start/Enqueue/Settle in test setup/teardown.
+      - path: eventbus/.*_test\.go
+        linters: [errcheck]
+
+      # Tests: style-only staticcheck findings (ST1023, QF1001).
+      - path: eventbus/(capabilities_test|driver/kafka/processing_test)\.go
+        linters: [staticcheck]
+
+      # Embedded-field selector style in the shared transport contract suite.
+      - path: eventbus/transport/contracttest/suite\.go
+        linters: [staticcheck]
+        text: QF1008
+
+      # if-else chains that would read better as switch statements.
+      - path: eventbus/driver/(kafka/scheduler|nats/lifecycle)\.go
+        linters: [gocritic]
+        text: ifElseChain
+
+      # Intentional in-place header filter: headers := record.Headers[:0].
+      - path: eventbus/driver/kafka/settlement\.go
+        linters: [gocritic]
+        text: appendAssign

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/thanhbvha/go-common/v2/recovery"
 )
 
 // Hook releases one service resource. Hooks should stop promptly when ctx is
@@ -56,14 +58,15 @@ func (s *Shutdown) Wait() error {
 }
 
 // WaitContext waits for SIGINT, SIGTERM, or ctx cancellation and then executes
-// the registered hooks. Signal resources are released before it returns.
+// the registered hooks. Signal handling is released before hooks run, so a
+// second SIGINT or SIGTERM terminates the process if a hook hangs.
 func (s *Shutdown) WaitContext(ctx context.Context) error {
 	signalCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	select {
 	case <-signalCtx.Done():
 	case <-s.done:
 	}
+	stop()
 	return s.Execute()
 }
 
@@ -94,7 +97,8 @@ func (s *Shutdown) Execute() error {
 func executeHook(ctx context.Context, hook Hook) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("panic: %v", recovered)
+			// Bounded: hook errors are returned to callers that typically log them.
+			err = errors.New("panic: " + recovery.Capture(recovered).Message)
 		}
 	}()
 	return hook(ctx)

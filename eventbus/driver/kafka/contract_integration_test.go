@@ -6,15 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	buscontract "github.com/thanhbvha/go-common/eventbus/contracttest"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	transportcontract "github.com/thanhbvha/go-common/eventbus/transport/contracttest"
-	commonkafka "github.com/thanhbvha/go-common/kafka"
+	buscontract "github.com/thanhbvha/go-common/v2/eventbus/contracttest"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	transportcontract "github.com/thanhbvha/go-common/v2/eventbus/transport/contracttest"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -23,7 +24,7 @@ import (
 var errKafkaContractResponseLoss = errors.New("synthetic response loss after durable Kafka produce")
 
 func TestKafkaTransportContract(t *testing.T) {
-	cfg := commonkafka.DefaultConfig()
+	cfg := kafkaIntegrationConfig(t)
 	probe, err := NewWithConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +34,7 @@ func TestKafkaTransportContract(t *testing.T) {
 	cancel()
 	_ = probe.Close(context.Background())
 	if err != nil {
-		t.Skipf("Kafka not available: %v", err)
+		kafkaFixtureUnavailable(t, err)
 	}
 
 	namespace := fmt.Sprintf("kafka_contract_%d", time.Now().UnixNano())
@@ -185,7 +186,7 @@ func kafkaAmbiguityState(t *testing.T, backend *kafkaTransport, topo transport.T
 }
 
 func TestKafkaBusContract(t *testing.T) {
-	cfg := commonkafka.DefaultConfig()
+	cfg := kafkaIntegrationConfig(t)
 	probe, err := NewWithConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +196,7 @@ func TestKafkaBusContract(t *testing.T) {
 	cancel()
 	_ = probe.Close(context.Background())
 	if err != nil {
-		t.Skipf("Kafka not available: %v", err)
+		kafkaFixtureUnavailable(t, err)
 	}
 
 	namespace := fmt.Sprintf("kafka_bus_contract_%d", time.Now().UnixNano())
@@ -211,15 +212,21 @@ func TestKafkaBusContract(t *testing.T) {
 		},
 		Topology: func(name string, kind transport.TopologyKind) transport.Topology {
 			name = strings.NewReplacer("/", "_", " ", "_").Replace(name)
-			return transport.Topology{Namespace: namespace, JobType: name, Kind: kind, Options: map[string]any{
-				"kafka.partitions": int32(1), "kafka.fetch_max_wait": 25 * time.Millisecond, "kafka.delay_batch_size": 10,
-			}}
+			topo := transport.Topology{Namespace: namespace, JobType: name, Kind: kind, Options: contractPartitionOptions(t, map[string]any{
+				"kafka.fetch_max_wait": 25 * time.Millisecond, "kafka.delay_batch_size": 10,
+			})}
+			if kind == transport.EventTopology {
+				WithEventLayoutTargeted()(&topo)
+			}
+			return topo
 		},
 		DispatchDue: func(ctx context.Context, tr transport.Transport, topo transport.Topology, now time.Time) (int64, error) {
 			return dispatchKafkaContractDue(ctx, tr.(*kafkaContractTransport).kafkaTransport, topo, now)
 		},
 		PrepareUnsettledRedelivery: func(*testing.T, transport.Topology) {},
 		DurableRedelivery:          true,
+		DLQRequeuePrefixOnly:       true,
+		SharedBroker:               true,
 		RepeatedReconnect:          true,
 		ReconnectSessionLifetime:   250 * time.Millisecond,
 		ReceiveWithin:              15 * time.Second,
@@ -352,4 +359,30 @@ func dispatchKafkaContractDue(ctx context.Context, backend *kafkaTransport, topo
 		}
 	}
 	return moved, nil
+}
+
+// contractPartitionOptions sets the partition counts of the Bus contract from
+// EVENTBUS_KAFKA_PARTITIONS (main, default 1) and EVENTBUS_KAFKA_AUX_PARTITIONS
+// (DLQ and delay topics, default: same as main). The default keeps the suite
+// on one partition; a larger value runs every case across partitions, which is
+// how a case that silently assumes one partition is found.
+func contractPartitionOptions(t *testing.T, options map[string]any) map[string]any {
+	t.Helper()
+	read := func(name string, fallback int32) int32 {
+		raw := os.Getenv(name)
+		if raw == "" {
+			return fallback
+		}
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || n < 1 {
+			t.Fatalf("%s must be a positive integer, got %q", name, raw)
+		}
+		return int32(n)
+	}
+	main := read("EVENTBUS_KAFKA_PARTITIONS", 1)
+	options["kafka.partitions"] = main
+	if aux := read("EVENTBUS_KAFKA_AUX_PARTITIONS", main); aux != main {
+		options[kafkaAuxPartitionsOption] = aux
+	}
+	return options
 }

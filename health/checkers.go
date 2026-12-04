@@ -3,43 +3,36 @@ package health
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
-
-	"github.com/redis/go-redis/v9"
-	"gorm.io/gorm"
 )
 
-// GORMChecker returns a CheckFunc that pings the underlying SQL DB from a *gorm.DB.
-func GORMChecker(db *gorm.DB) CheckFunc {
-	return func(ctx context.Context) error {
-		sqlDB, err := db.DB()
-		if err != nil {
-			return fmt.Errorf("failed to get sql.DB: %w", err)
-		}
-		return sqlDB.PingContext(ctx)
-	}
-}
-
-// RedisChecker returns a CheckFunc that pings a Redis client.
-func RedisChecker(client redis.UniversalClient) CheckFunc {
-	return func(ctx context.Context) error {
-		return client.Ping(ctx).Err()
-	}
+// httpCheckClient does not follow redirects: a 302 to a login page that
+// answers 200 must not make a broken service look healthy. Per-request
+// deadlines come from the probe context.
+var httpCheckClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
 // HTTPChecker returns a CheckFunc that performs a GET to the given URL.
 // expectedStatus is the HTTP status code considered healthy (e.g., 200).
+// Redirects are not followed, so a 3xx status is compared as returned.
 func HTTPChecker(url string, expectedStatus int) CheckFunc {
 	return func(ctx context.Context) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return err
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := httpCheckClient.Do(req)
 		if err != nil {
 			return err
 		}
-		defer resp.Body.Close()
+		defer func() {
+			// Drain a bounded amount so the keep-alive connection is reused
+			// instead of paying a new TCP/TLS handshake on every probe.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			_ = resp.Body.Close()
+		}()
 		if resp.StatusCode != expectedStatus {
 			return fmt.Errorf("unexpected status: got %d, want %d", resp.StatusCode, expectedStatus)
 		}

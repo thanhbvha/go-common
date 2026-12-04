@@ -8,9 +8,9 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus/registry"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	commonredis "github.com/thanhbvha/go-common/redis"
+	"github.com/thanhbvha/go-common/v2/eventbus/registry"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	commonredis "github.com/thanhbvha/go-common/v2/redis"
 )
 
 func init() {
@@ -158,9 +158,6 @@ type redisTransport struct {
 
 var (
 	_ transport.Transport               = (*redisTransport)(nil)
-	_ transport.Deduper                 = (*redisTransport)(nil)
-	_ transport.TopologyDeduper         = (*redisTransport)(nil)
-	_ transport.PublicationDeduper      = (*redisTransport)(nil)
 	_ transport.DLQAdmin                = (*redisTransport)(nil)
 	_ transport.CursorDLQAdmin          = (*redisTransport)(nil)
 	_ transport.StatsReader             = (*redisTransport)(nil)
@@ -589,12 +586,12 @@ func (t *redisTransport) Consume(ctx context.Context, sub transport.Subscription
 		cursors[i] = "0-0"
 	}
 	nextReclaim := time.Time{}
-	preferred := 0
+	reader := streamIntake{client: t.rc, streams: streams, group: group, consumer: consumer, block: min(blockTime, 2*time.Second)}
 	for ctx.Err() == nil {
 		if !time.Now().Before(nextReclaim) {
 			complete := true
 			for offset := range len(streams) {
-				index := (preferred + offset) % len(streams)
+				index := (reader.preferred + offset) % len(streams)
 				if err := acquire(); err != nil {
 					return err
 				}
@@ -623,14 +620,7 @@ func (t *redisTransport) Consume(ctx context.Context, sub transport.Subscription
 		if err != nil {
 			return err
 		}
-		stream := streams[preferred]
-		res, err := t.rc.XReadGroup(ctx, &goredis.XReadGroupArgs{
-			Group:    group,
-			Consumer: consumer,
-			Streams:  []string{stream, ">"},
-			Count:    int64(reserved),
-			Block:    min(blockTime, 2*time.Second),
-		}).Result()
+		res, err := reader.read(ctx, int64(reserved))
 
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -639,8 +629,7 @@ func (t *redisTransport) Consume(ctx context.Context, sub transport.Subscription
 			}
 			if err == goredis.Nil {
 				releaseN(reserved)
-				// Block timeout
-				preferred = (preferred + 1) % len(streams)
+				// Idle timeout or wake-up: retry intake with a fresh budget.
 				continue
 			}
 			releaseN(reserved)
@@ -669,7 +658,6 @@ func (t *redisTransport) Consume(ctx context.Context, sub transport.Subscription
 		if unused := reserved - deliveredCount; unused > 0 {
 			releaseN(unused)
 		}
-		preferred = (preferred + 1) % len(streams)
 	}
 	return ctx.Err()
 }
@@ -689,47 +677,11 @@ func generateID() string {
 	return fmt.Sprintf("%d", time.Now().UnixNano())
 }
 
-func (t *redisTransport) Reserve(ctx context.Context, dedupeKey string, ttl time.Duration) (bool, error) {
-	// Legacy direct calls have no topology information. Isolate their storage
-	// from topology-scoped engine reservations.
-	return t.rc.SetNX(ctx, "eventbus:dedupe:"+dedupeKey, "1", ttl).Result()
-}
-
-func (t *redisTransport) Release(ctx context.Context, dedupeKey string) error {
-	key := "eventbus:dedupe:" + dedupeKey
-	return t.rc.Del(ctx, key).Err()
-}
-
-func (t *redisTransport) ReserveTopology(ctx context.Context, topo transport.Topology, key string, ttl time.Duration) (bool, error) {
-	if err := t.validateTopologyOptions(topo, false); err != nil {
-		return false, err
-	}
-	if key == "" || ttl <= 0 {
-		return false, fmt.Errorf("redis: dedupe key and positive TTL required")
-	}
-	return t.rc.SetNX(ctx, t.dedupeKey(topo, key), "1", ttl).Result()
-}
-
-func (t *redisTransport) ReleaseTopology(ctx context.Context, topo transport.Topology, key string) error {
-	if err := t.validateTopologyOptions(topo, false); err != nil {
-		return err
-	}
-	if key == "" {
-		return fmt.Errorf("redis: dedupe key required")
-	}
-	return t.rc.Del(ctx, t.dedupeKey(topo, key)).Err()
-}
-
 var (
 	beginPublicationScript   = goredis.NewScript(luaBeginPublication)
 	confirmPublicationScript = goredis.NewScript(luaConfirmPublication)
 	abortPublicationScript   = goredis.NewScript(luaAbortPublication)
 )
-
-func (t *redisTransport) BeginPublication(ctx context.Context, topo transport.Topology, key, reservationID string, ttl time.Duration) (transport.DedupeReservationState, error) {
-	reservation, err := t.BeginPublicationWithResult(ctx, topo, key, reservationID, ttl)
-	return reservation.State, err
-}
 
 func (t *redisTransport) BeginPublicationWithResult(ctx context.Context, topo transport.Topology, key, reservationID string, ttl time.Duration) (transport.PublicationReservation, error) {
 	if err := t.validateTopologyOptions(topo, false); err != nil {

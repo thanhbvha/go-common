@@ -3,14 +3,15 @@ package redis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func hashTag(t *testing.T, key string) string {
@@ -50,35 +51,41 @@ func TestTopologyKeysShareClusterHashTagAndIsolateTuples(t *testing.T) {
 	}
 }
 
-func TestScopedDedupeIsolationExpiryAndRelease(t *testing.T) {
+func TestScopedDedupeIsolationExpiryAndAbort(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rc := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	defer rc.Close()
 	backend := New(rc).(*redisTransport)
 	ctx := context.Background()
 	topologies := []transport.Topology{{Namespace: "one", JobType: "job"}, {Namespace: "two", JobType: "job"}, {Namespace: "one", JobType: "other"}, targetedEventTopology("one", "job")}
-	for _, topo := range topologies {
-		ok, err := backend.ReserveTopology(ctx, topo, "same", time.Minute)
-		if err != nil || !ok {
+	begin := func(topo transport.Topology, owner string) transport.DedupeReservationState {
+		t.Helper()
+		reservation, err := backend.BeginPublicationWithResult(ctx, topo, "same", owner, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reservation.State
+	}
+	for index, topo := range topologies {
+		if begin(topo, fmt.Sprintf("a-%d", index)) != transport.DedupeReservationAcquired {
 			t.Fatal("reservation crossed topology scope")
 		}
-		ok, err = backend.ReserveTopology(ctx, topo, "same", time.Minute)
-		if err != nil || ok {
+		if begin(topo, fmt.Sprintf("b-%d", index)) == transport.DedupeReservationAcquired {
 			t.Fatal("duplicate not detected")
 		}
 	}
-	if err := backend.ReleaseTopology(ctx, topologies[0], "same"); err != nil {
+	if err := backend.AbortPublication(ctx, topologies[0], "same", "a-0"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := backend.ReserveTopology(ctx, topologies[1], "same", time.Minute); err != nil || ok {
-		t.Fatal("release affected other topology")
+	if begin(topologies[1], "c-1") == transport.DedupeReservationAcquired {
+		t.Fatal("abort affected other topology")
 	}
-	if ok, err := backend.ReserveTopology(ctx, topologies[0], "same", time.Minute); err != nil || !ok {
-		t.Fatal("release did not reopen reservation")
+	if begin(topologies[0], "c-0") != transport.DedupeReservationAcquired {
+		t.Fatal("abort did not reopen reservation")
 	}
 	mr.FastForward(time.Minute)
-	for _, topo := range topologies {
-		if ok, err := backend.ReserveTopology(ctx, topo, "same", time.Minute); err != nil || !ok {
+	for index, topo := range topologies {
+		if begin(topo, fmt.Sprintf("d-%d", index)) != transport.DedupeReservationAcquired {
 			t.Fatal("reservation did not expire")
 		}
 	}
@@ -92,11 +99,13 @@ func TestPublicationDedupeRequiresConfirmedState(t *testing.T) {
 	ctx := context.Background()
 	topo := transport.Topology{Namespace: "dedupe", JobType: "job"}
 
-	state, err := backend.BeginPublication(ctx, topo, "same", "owner-1", time.Minute)
+	reservation, err := backend.BeginPublicationWithResult(ctx, topo, "same", "owner-1", time.Minute)
+	state := reservation.State
 	if err != nil || state != transport.DedupeReservationAcquired {
 		t.Fatalf("begin = %d, %v", state, err)
 	}
-	state, err = backend.BeginPublication(ctx, topo, "same", "owner-2", time.Minute)
+	reservation, err = backend.BeginPublicationWithResult(ctx, topo, "same", "owner-2", time.Minute)
+	state = reservation.State
 	if err != nil || state != transport.DedupeReservationPending {
 		t.Fatalf("unconfirmed state = %d, %v", state, err)
 	}
@@ -106,13 +115,14 @@ func TestPublicationDedupeRequiresConfirmedState(t *testing.T) {
 	if err := backend.ConfirmPublication(ctx, topo, "same", "owner-1"); err != nil {
 		t.Fatal(err)
 	}
-	state, err = backend.BeginPublication(ctx, topo, "same", "owner-3", time.Minute)
+	reservation, err = backend.BeginPublicationWithResult(ctx, topo, "same", "owner-3", time.Minute)
+	state = reservation.State
 	if err != nil || state != transport.DedupeReservationPublished {
 		t.Fatalf("confirmed state = %d, %v", state, err)
 	}
 }
 
-// DS-60: the public producer must select the scoped extension, not just expose
+// The public producer must select the scoped extension, not just expose
 // it for direct driver calls. Tasks and events with equal names remain isolated.
 func TestEngineUsesTopologyScopedRedisDedupe(t *testing.T) {
 	mr := miniredis.RunT(t)

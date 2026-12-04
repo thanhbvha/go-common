@@ -1,40 +1,18 @@
 # Gateway / worker / router example
 
-## WebSocket module capabilities
+Runs the WebSocket module as separate processes: gateways hold the connections, workers run business logic, routers deliver notifications to the gateways that host the recipients. EventBus (Redis Streams, NATS JetStream or Kafka) carries the business work; Redis Pub/Sub or NATS Core carries targeted delivery; Redis always holds the session and room registry.
 
-| Capability | Behavior |
+## Roles and drivers
+
+| Role | Responsibility |
 |---|---|
-| WebSocket connections | Adapters support net/http, Gin, Echo, and Fiber. This cluster example uses net/http. |
-| Connection management | The manager assigns connections to shards and manages read/write pumps, ping/pong, timeouts, and shutdown. |
-| Identity and resource limits | Supports authentication, authorization, quotas, rate limits, bounded queues, and configurable slow-consumer disconnection. |
-| Local messaging | Sends to a connection, user, or room, or broadcasts within a shard. A user can have multiple sessions/devices. |
-| Cluster messaging | The router delivers to a user, a specific session, or a room across shards/nodes. The new routing APIs isolate targets by tenant. |
-| Session tracking | Redis stores locations, lease TTLs, and generations. Reconnecting with the same session ID updates the destination gateway. |
-| Client event dispatch | `Dispatch: Local` runs callbacks through a bounded executor. `Dispatch: Business` publishes commands through the EventBus bridge. |
-| Operations | Provides readiness, counters, queue-wait metrics, benchmarks, and enqueue-latency sampling tools. |
+| `gateway` | Authenticates clients, manages connections, shards and rooms, registers sessions, runs local handlers or publishes business commands, enqueues payloads and writes socket frames |
+| `worker` | Instances compete for task `ws.command`, run the business logic and publish event `ws.notification` |
+| `router` | Instances share subscriber group `realtime-router`, split `ws.notification` processing, resolve locations and deliver to the destination gateways |
+| `publish` | External producer that publishes a user or room notification through EventBus |
+| `load` | Calls the Router directly to measure the round trip to gateway enqueue; bypasses business tasks and events |
 
-The module supports standalone operation, legacy Redis/NATS pub/sub, and opt-in
-targeted routing through `ManagerConfig.Distributed`. In distributed mode, the
-manager substitutes a noop legacy pub/sub backend to avoid duplicate publication
-paths. Applications use the Router for cross-node messaging. Local shard APIs
-retain their shard-scoped behavior.
-
-### How WebSocket and EventBus work together
-
-WebSocket maintains connections and places outgoing data into connection queues.
-EventBus transports business commands/events, distributes work among worker/router
-instances, and handles retry/DLQ behavior. The Redis registry identifies the nodes
-hosting a session or room; targeted transport delivers messages to those nodes.
-
-| Component / example role | Responsibility |
-|---|---|
-| `gateway` | Authenticates clients, manages connections/shards/rooms, registers sessions, runs local handlers or publishes business commands, enqueues payloads, and writes socket frames. |
-| `worker` | Instances compete for Task `ws.command`, execute business logic, and publish Event `ws.notification`. |
-| `router` | Instances share subscriber group `realtime-router`, divide Event `ws.notification` processing, resolve locations, and deliver to destination gateways. |
-| `publish` | An external producer that publishes user or room notifications through EventBus. |
-| `load` | Calls the Router directly to measure the round trip to gateway enqueue. It bypasses business Tasks/Events. |
-
-| EventBus driver | Delivery driver | Business Task/Event | Targeted delivery + result | Registry |
+| `-eventbus-driver` | `-delivery-driver` | Business task/event | Targeted delivery | Registry |
 |---|---|---|---|---|
 | `redis` | `redis` | Redis Streams | Redis Pub/Sub | Redis |
 | `redis` | `nats` | Redis Streams | NATS Core | Redis |
@@ -43,16 +21,11 @@ hosting a session or room; targeted transport delivers messages to those nodes.
 | `kafka` | `redis` | Kafka | Redis Pub/Sub | Redis |
 | `kafka` | `nats` | Kafka | NATS Core | Redis |
 
-Select drivers independently with `-eventbus-driver` and `-delivery-driver`.
-The legacy `-broker redis` / `-broker nats` shorthand still supplies the default
-for either driver when its explicit flag is omitted. Kafka is an EventBus
-backend, not a WebSocket delivery backend.
+Select the two independently; the `-broker redis|nats` shorthand sets the default for whichever is omitted. Kafka is an EventBus backend only, not a delivery backend. JetStream is needed only when EventBus uses NATS, so Kafka + NATS delivery works with a plain NATS Core server. Each gateway uses two fixed delivery subscriptions per node incarnation, independent of connection count, and gateways never connect to each other.
 
-Each gateway uses two fixed delivery/result subscriptions per node incarnation,
-independent of connection count. Gateways, workers, and routers connect to the
-broker. Gateways do not establish WebSocket connections to each other.
+## Flows
 
-## Overall flow
+### Overall
 
 ```mermaid
 flowchart TD
@@ -81,13 +54,9 @@ flowchart TD
     QB -->|"write pump / text frame"| CB
 ```
 
-The arrows to A/B illustrate possible destinations. User/session delivery targets
-only nodes hosting the resolved sessions; room delivery targets nodes with room
-membership. Notifications are not broadcast to every node. `room.join` updates
-local/Redis membership and returns `room.joined` directly through the connection
-queue, without EventBus.
+User and session delivery targets only the nodes hosting the resolved sessions; room delivery targets nodes with room members; nothing is broadcast to every node. `room.join` updates local and Redis membership and replies `room.joined` through the connection queue, without EventBus.
 
-## Business flow: client → worker → notification → client
+### Business: client → worker → notification → client
 
 ```mermaid
 sequenceDiagram
@@ -127,18 +96,9 @@ sequenceDiagram
     DEST-->>C: Write pump sends frame when processing the queue
 ```
 
-The destination gateway may be the source gateway or a different node after
-reconnect. Once EventBus accepts a task, the worker continues processing it even
-if the client disconnects. This example echoes the business payload. Applications
-replace that handler with business logic and manage DB transactions/outboxes
-where required.
+The destination gateway may be the source gateway or, after a reconnect, a different node. Once EventBus accepts a task, the worker keeps processing it even if the client disconnects. The example worker just echoes the payload; a real one runs business logic and manages DB transactions and outboxes. The EventBus event is `ws.notification`; `business.completed` is the `type` of the frame sent to the client. Custom events such as `order.completed` can be added with `bridge.Mapping`, which this example does not register.
 
-The EventBus event in this example is **`ws.notification`**. `business.completed`
-is the `type` field in the frame sent to the client. Custom business events such
-as `order.completed` can be integrated through `bridge.Mapping`; this example
-does not register such a mapping.
-
-## Chat room flow: local handler → room across shards/nodes
+### Chat room: local handler → room across nodes
 
 ```mermaid
 sequenceDiagram
@@ -171,13 +131,9 @@ sequenceDiagram
     GB-->>B: Write pump sends chat.message
 ```
 
-In this example, `chat.send` uses targeted transport directly. It does not publish
-Task `ws.command` or Event `ws.notification`. A local handler can still call Redis
-and the broker; "Local" describes where the callback executes. To route chat
-through a business worker for persistence or moderation, applications must register
-the corresponding dispatch policy and worker.
+`chat.send` uses targeted transport directly and does not publish `ws.command` or `ws.notification`; "Local" describes where the callback runs, and it may still call Redis and the broker. To route chat through a business worker for persistence or moderation, register the matching dispatch policy and worker.
 
-## Reconnect flow: a session moves to another gateway
+### Reconnect: a session moves to another gateway
 
 ```mermaid
 sequenceDiagram
@@ -205,38 +161,22 @@ sequenceDiagram
     B-->>C: Write pump sends frame
 ```
 
-If the location changes between resolution and delivery, a `stale`/`not_found`
-result triggers up to two re-resolves. Fencing and leases do not synchronously
-revoke every old connection. A superseded session on the old node is closed when
-renewal detects the new generation. Without a supplied session ID, the gateway
-creates a new ID per connection and does not assume two connections represent
-the same device.
+If the location changes between resolution and delivery, a `stale` or `not_found` result triggers up to two re-resolves. Fencing does not synchronously revoke every old connection: a superseded session is closed on the old node when renewal detects the new generation. Without a supplied session ID, the gateway creates a new ID per connection and does not assume two connections are the same device.
 
 ### Delivery guarantees
 
-- `enqueued` confirms acceptance into a gateway queue. Socket writes or client
-  receipt can still fail afterward. The relative order of the enqueue ACK and
-  socket write depends on scheduling because the write pump runs independently.
-- A missing delivery result is `unknown`. Retries reuse the same message ID for
-  deduplication. Dedupe has TTL/capacity limits and does not guarantee exactly-once
-  delivery.
-- Offline is a terminal bridge outcome, so the EventBus handler succeeds. There
-  is currently no offline inbox, reconnect replay, or client ACK.
-- The Redis registry is required even with NATS. An expired lease prevents new
-  gateway connection admission/delivery until renewal/reconciliation succeeds.
+- `enqueued` means accepted into a gateway queue. Socket writes or client receipt can still fail, and the order of the enqueue ACK relative to the socket write depends on scheduling.
+- A missing result is `unknown`. Retries reuse the same message ID; dedupe has TTL and capacity limits and is not exactly-once.
+- Offline is a terminal bridge outcome, so the EventBus handler succeeds. There is no offline inbox, reconnect replay or client ACK.
+- The Redis registry is required even with NATS. An expired lease stops new admission and delivery at that gateway until renewal succeeds.
 
-## Running the example
+## Run it
 
-Requires Redis for the session registry. EventBus can use Redis Streams, NATS
-JetStream, or Kafka; targeted delivery can independently use Redis Pub/Sub or
-NATS Core. Enable JetStream (`-js`) only when EventBus uses NATS. Kafka + NATS
-delivery works with a NATS Core server without JetStream.
-Use consistent driver, address, and namespace settings for every role.
-
-Run in separate terminals (replace `-broker redis` with `-broker nats` for NATS):
+Requires Redis for the registry. Use the same drivers, addresses and namespace for every role, and run each command in its own terminal. Replace `-broker redis` with `-broker nats` for NATS (JetStream needed only when EventBus uses NATS).
 
 ```bash
 export WS_EXAMPLE_CLIENT_TOKEN=local-demo-token
+export WS_EXAMPLE_BROKER_KEY="$(openssl rand -hex 32)"   # >= 32 bytes, identical for every role
 
 go run ./examples/websocket/cluster -broker redis -role gateway -addr 127.0.0.1:8080
 go run ./examples/websocket/cluster -broker redis -role gateway -addr 127.0.0.1:8081
@@ -244,12 +184,25 @@ go run ./examples/websocket/cluster -broker redis -role worker
 go run ./examples/websocket/cluster -broker redis -role router
 ```
 
+| Flag | Default | Purpose |
+|---|---|---|
+| `-role` | `gateway` | `gateway`, `worker`, `router`, `publish` or `load` |
+| `-broker` | `redis` | Shorthand for both drivers below |
+| `-eventbus-driver` / `-delivery-driver` | from `-broker` | Select each independently |
+| `-kafka` | `127.0.0.1:9092` | Comma-separated Kafka brokers |
+| `-redis` / `-nats` | `127.0.0.1:6379` / NATS default | Registry (and Redis delivery) address / NATS URL |
+| `-namespace` | `eventbus`, `ws-example` | Isolates EventBus topologies and routing resources |
+| `-addr` | `127.0.0.1:8080` | Gateway HTTP address |
+| `-tenant`, `-user`, `-room`, `-text`, `-count` | `demo`, `alice`, —, `hello`, `1000` | Targets and sample count for `publish` and `load` |
+| `-config` | `WS_EXAMPLE_CONFIG` | Optional shared config for gateway limits |
+
 ### Kafka EventBus with NATS delivery
 
-Run these commands in separate terminals, with Kafka, Redis and NATS Core running:
+With Kafka, Redis and a NATS Core server running:
 
 ```bash
 export WS_EXAMPLE_CLIENT_TOKEN=local-demo-token
+export WS_EXAMPLE_BROKER_KEY="$(openssl rand -hex 32)"
 
 go run ./examples/websocket/cluster -eventbus-driver kafka -delivery-driver nats -kafka 127.0.0.1:9092 -namespace kafka-demo -role gateway -addr 127.0.0.1:8080
 go run ./examples/websocket/cluster -eventbus-driver kafka -delivery-driver nats -kafka 127.0.0.1:9092 -namespace kafka-demo -role gateway -addr 127.0.0.1:8081
@@ -257,11 +210,7 @@ go run ./examples/websocket/cluster -eventbus-driver kafka -delivery-driver nats
 go run ./examples/websocket/cluster -eventbus-driver kafka -delivery-driver nats -kafka 127.0.0.1:9092 -namespace kafka-demo -role router
 ```
 
-Replace `-delivery-driver nats` with `-delivery-driver redis` for Redis Pub/Sub
-delivery. `-kafka` accepts comma-separated broker addresses. `-redis` and `-nats`
-set the registry/Redis delivery address and NATS server URL respectively.
-`-namespace` isolates EventBus topologies and routing resources; without it,
-legacy EventBus namespace `eventbus` and routing prefix `ws-example` are retained.
+Use `-delivery-driver redis` for Redis Pub/Sub delivery.
 
 ```mermaid
 flowchart LR
@@ -275,26 +224,13 @@ flowchart LR
     Q --> C["Client"]
 ```
 
-Kafka controls durable business processing, consumer groups and retry/DLQ.
-The router bridges that processing to the chosen delivery transport; brokers do
-not forward messages to one another automatically. `WithEventLayoutTargeted`
-configures Kafka subscriber retry isolation, not gateway destinations.
+Kafka controls durable business processing, consumer groups and retry/DLQ; the router bridges that to the delivery transport, and brokers never forward messages to each other. `WithEventLayoutTargeted` configures Kafka subscriber retry isolation, not gateway destinations.
 
 ### Publication dedupe policy
 
-The bridge defaults to `DedupeRequired`, preserving confirmed producer-side
-deduplication for Memory, Redis and NATS. Built-in buses expose the optional
-`eventbus.CapabilityProvider`; when a driver reports no dedupe support, the bridge
-rejects this policy at construction, before declaring topologies.
+The bridge defaults to `DedupeRequired`, which keeps confirmed producer-side dedupe on Memory, Redis and NATS. Built-in buses implement `eventbus.CapabilityProvider`, so a driver without dedupe makes the bridge reject this policy at construction, before any topology is declared.
 
-Kafka does not support EventBus confirmed publication dedupe. The example
-explicitly configures `bridge.DedupeDisabled` for Kafka and logs that choice.
-Stable EventBus/message IDs and bounded gateway dedupe remain active, but producer
-retries may publish duplicate commands/events. Business handlers need application
-idempotency/inbox handling, with an outbox when DB/publication atomicity is needed.
-This policy does not provide exactly-once processing or client receipt guarantees.
-
-Direct library wiring uses the same independent dependencies:
+Kafka has no confirmed publication dedupe, so the example sets `bridge.DedupeDisabled` for Kafka and logs that choice. Stable message IDs and bounded gateway dedupe stay active, but a producer retry can publish a duplicate command or event, so business handlers need idempotency or inbox handling (and an outbox when the DB write and publication must be atomic). This is not exactly-once processing or a client-receipt guarantee.
 
 ```go
 integration, err := bridge.New(bridge.Config{
@@ -311,99 +247,60 @@ if err != nil {
 // Register task handlers/mappings before kafkaBus.Start(startupCtx).
 ```
 
-### Connect and send messages
+## Connect and send
 
-Connect two interactive clients to different gateways:
+Two interactive clients on different gateways:
 
 ```bash
 go run ./examples/websocket/client -url ws://127.0.0.1:8080/ws -tenant demo -user alice -session alice-device -token local-demo-token -probe=false
 go run ./examples/websocket/client -url ws://127.0.0.1:8081/ws -tenant demo -user bob -session bob-device -token local-demo-token -probe=false
 ```
 
-On both clients, enter `/join demo:room`. Enter `/chat demo:room hello` on one;
-both receive `chat.message` despite being on different shards/nodes.
+On both, `/join demo:room`; then `/chat demo:room hello` on one reaches both, across shards and nodes. This gateway supports only `room.join`, `chat.send` and `business`; other commands of the interactive client are not implemented here.
 
 Publish through EventBus to a user or room:
 
 ```bash
 go run ./examples/websocket/cluster -broker redis -role publish -tenant demo -user alice -text hello
 go run ./examples/websocket/cluster -broker redis -role publish -tenant demo -room demo:room -text hello
+# Kafka example: same driver and namespace flags as the gateway
+go run ./examples/websocket/cluster -eventbus-driver kafka -delivery-driver nats -kafka 127.0.0.1:9092 -namespace kafka-demo -role publish -tenant demo -user alice -text hello
 ```
 
-Send this client frame using a WebSocket client to exercise the business worker:
+To exercise the business worker, send this frame from any WebSocket client:
 
 ```json
 {"type":"business","data":{"action":"example"}}
 ```
 
-The worker publishes EventBus event `ws.notification`, containing a WebSocket
-payload with type `business.completed`; the router resolves the user's current
-sessions and targets their gateway. Reconnect `alice-device` to port
-8081 and publish again to exercise location replacement. The notification is
-not stored if Alice is offline.
+The worker publishes `ws.notification` carrying a `business.completed` payload, and the router sends it to the user's current sessions. Reconnect `alice-device` on port 8081 and publish again to see the location move. Nothing is stored if Alice is offline.
 
-For the mixed Kafka example, publish with the same driver and namespace settings:
+## Measure
 
-```bash
-go run ./examples/websocket/cluster -eventbus-driver kafka -delivery-driver nats -kafka 127.0.0.1:9092 -namespace kafka-demo -role publish -tenant demo -user alice -text hello
-```
-
-Measure enqueue round-trip p95/p99 with connected clients:
+Enqueue round-trip p95/p99 with connected clients:
 
 ```bash
 go run ./examples/websocket/cluster -broker redis -role load -tenant demo -user alice -count 10000
-go run ./examples/websocket/cluster -broker nats -role load -tenant demo -room demo:room -count 10000
+go run ./examples/websocket/cluster -broker nats  -role load -tenant demo -room demo:room -count 10000
 ```
 
-`load` rejects offline or partially failed samples rather than reporting them as
-successful throughput. It measures routing through the broker to gateway enqueue,
-including registry lookup; it does not measure client receipt. Use the existing
-`examples/websocket/loadtest` tooling for connection churn and socket workloads.
-
-For actual client receipt measurements, target the gateway with the fanout
-scenario (the default `system.ping` scenario is not implemented by this gateway):
+`load` rejects offline or partially failed samples instead of counting them as throughput. It measures routing through the broker to gateway enqueue, including the registry lookup, but not client receipt. For client-receipt latency use the fan-out scenario of the load generator against a gateway (its default `system.ping` scenario is not implemented by this gateway):
 
 ```bash
 go run ./examples/websocket/loadtest -target=ws://127.0.0.1:8080/ws -scenario=fanout -connections=100 -group-size=5 -messages=60 -rate=1
 ```
 
-Set the load client's `WS_EXAMPLE_CLIENT_TOKEN` to the gateway credential. Groups
-include the sender; this command expects 30,000 receipts. A single invocation
-connects to one endpoint. Use a load balancer spreading those sockets across
-gateways to exercise cross-node room delivery.
+Set `WS_EXAMPLE_CLIENT_TOKEN` for the load client to the gateway credential. Groups include the sender, so this command expects 30,000 receipts. One invocation targets one endpoint; spread sockets across gateways with a load balancer to exercise cross-node room delivery. For connection churn and socket workloads use the [load generator](../README.md#load-generator).
 
-Gateways expose authenticated aggregate metrics at `GET /admin/stats`. Set
-`WS_EXAMPLE_ADMIN_TOKEN` separately and send it in the `Authorization: Bearer`
-header; the route denies all access when that token is absent. Snapshots contain
-manager queue/handler/runtime statistics, gateway `LeaseFailures`,
-`UnregisterFailures`, `UnregisterRetries`, `Enqueued`, `Rejected`, and router
-counters. They omit per-shard identity keys. `Enqueued` confirms gateway admission,
-not client receipt. Keep this endpoint on an internal network.
+Gateways expose aggregate metrics at `GET /admin/stats`, authenticated with `WS_EXAMPLE_ADMIN_TOKEN` in an `Authorization: Bearer` header (every request is denied while the variable is unset). Snapshots hold manager queue, handler and runtime statistics, gateway `LeaseFailures`, `UnregisterFailures`, `UnregisterRetries`, `Enqueued` and `Rejected`, and router counters, without per-shard identity keys. `Enqueued` confirms gateway admission, not client receipt. Keep this endpoint on an internal network.
 
-Optionally start a gateway with `-config=examples/websocket/config.yaml` (or
-`WS_EXAMPLE_CONFIG`) to apply the shared example's queue, concurrency and
-connection limits with `WS_EXAMPLE_` overrides. Without a config file the cluster
-gateway retains core defaults. Broker/role/address flags and the gateway's token
-environment variables remain authoritative; this option loads manager and handshake
-limits. Without a file the handshake limits remain 1,000/s, burst 2,000 and 100/IP,
-now wired per instance. For 1,000 clients from one IP, opt into
-`-config=examples/websocket/config.loadtest.yaml` on the gateway and loadtest.
+## Gateway limits
 
-Reconnect clients should reuse a stable session ID for the same logical device.
-Register replacement and targeted session resolution use Redis `HGET` fast paths;
-new admission below quota avoids a full scan. User-wide resolution still returns
-all live sessions, and admission at quota can scan expired entries. Expired
-metadata is removed on demand and may remain in Redis until touched. No expiry
-sorted set or migration is required. Manager shutdown handles gateway session and
-room cleanup; examples must not independently delete registry records, which could
-race with reconnect ownership fencing.
+Without a config file the gateway keeps the core defaults, with handshake limits of 1,000/s, burst 2,000 and 100 per IP, wired per instance. To apply the shared example's queue, concurrency and connection limits, start the gateway with `-config=examples/websocket/config.yaml` (or `WS_EXAMPLE_CONFIG`) and use `WS_EXAMPLE_` overrides. Broker, role and address flags and the gateway's token variables stay authoritative. For 1,000 clients from one IP use `-config=examples/websocket/config.loadtest.yaml` on both the gateway and the load test.
 
-This is a local demonstration: one bearer token permits choosing identity query
-parameters. Production authentication must derive tenant/user/session from a
-verified token. Apply room membership/business authorization in the application.
-The example supports `room.join`, `chat.send`, and `business`; other commands of
-the original interactive client are not implemented here.
+Clients should reuse a stable session ID per logical device. Replacement and targeted session lookup use Redis `HGET` fast paths, and admission below quota avoids a full scan; user-wide resolution returns all live sessions and admission at quota can scan expired entries. Expired metadata is removed on demand and may remain in Redis until touched. Manager shutdown handles gateway session and room cleanup, so examples must not delete registry records themselves: that could race with reconnect ownership fencing.
 
+This is a local demonstration: one bearer token lets a client choose its identity through query parameters. Production authentication must derive tenant, user and session from a verified token and apply room and business authorization in the application.
 
 ## Verification
 
@@ -414,12 +311,12 @@ WS_KAFKA_INTEGRATION=1 WS_KAFKA_BROKERS=127.0.0.1:9092 go test -race -tags=integ
 WS_KAFKA_INTEGRATION=1 WS_KAFKA_BROKERS=127.0.0.1:9092 go test -tags=integration -run TestProvisioningBypassesCachedMissingLayoutTopic ./eventbus/driver/kafka
 ```
 
-Use a disposable Kafka broker for integration. Kafka cases are skipped unless
-`WS_KAFKA_INTEGRATION=1`; once enabled, broker failures fail the test. Tests use
-unique namespaces. The example test creates temporary topics in that broker;
-dispose of the test broker after the run. Redis servers and NATS servers are
-started locally by the test fixtures. The Kafka bridge test exercises queue-full
-retry, a lost result after enqueue, reconnect fencing, and rooms across gateways.
-Kafka delayed retry uses its driver scheduler and is not an immediate realtime
-fallback. The end-to-end matrix also covers Redis/NATS mixed configurations and
-the legacy `-broker` shorthand.
+Kafka cases are skipped unless `WS_KAFKA_INTEGRATION=1`; once enabled, a broker failure fails the test. Use a disposable Kafka broker: the example test creates temporary topics under unique namespaces, so dispose of the broker afterwards. Redis and NATS servers are started locally by the test fixtures. The Kafka bridge test covers queue-full retry, a lost result after enqueue, reconnect fencing and rooms across gateways. Kafka delayed retry uses the driver's scheduler and is not an immediate realtime fallback. The end-to-end matrix also covers the mixed Redis/NATS configurations and the `-broker` shorthand.
+
+## Best Practices
+
+- Redis is required for the session registry even when NATS delivers messages.
+- Reuse a stable session ID per logical device and the same drivers, addresses and namespace on every role.
+- A missing result is `unknown`; retries reuse the message ID, and dedupe is bounded and not exactly-once.
+- This gateway trusts a bearer token for identity selection: production must derive tenant, user and session from a verified token.
+- Use a disposable Kafka broker for the integration tests.

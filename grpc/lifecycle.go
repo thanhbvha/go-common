@@ -10,12 +10,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/thanhbvha/go-common/logger"
+	"github.com/thanhbvha/go-common/v2/logger"
 	"google.golang.org/grpc"
 )
 
 // Serve runs a standalone server, handling SIGINT/SIGTERM and bounded shutdown.
-// It no longer registers with the deprecated utils/graceful global registry.
+// It registers no process-global shutdown hook.
 // Applications with multiple components should use ListenAndServe or ServeContext
 // with their application context, and let one application own signal handling.
 func (s *Server) Serve() error {
@@ -120,6 +120,11 @@ func (s *Server) ServeContext(ctx context.Context, lis net.Listener) error {
 	var err error
 	select {
 	case err = <-served:
+		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			// Native Serve only closes the listener on an accept failure; established
+			// connections would keep running handlers. Drain them with the bounded policy.
+			_ = s.Shutdown(context.Background())
+		}
 	case <-s.shutdownForced:
 		// Native Serve may itself wait for stop to finish. A handler that ignores
 		// cancellation must not extend this wrapper's shutdown deadline.

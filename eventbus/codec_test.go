@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 )
 
 type TestPayload struct {
@@ -37,7 +37,7 @@ func TestCodecEncodesAndValidatesDedupeTTL(t *testing.T) {
 	}
 }
 
-func TestBug_C2_CodecInt64Precision(t *testing.T) {
+func TestCodecInt64Precision(t *testing.T) {
 	codec := NewCodec(nil)
 
 	// An int64 larger than 2^53, which would lose precision if unmarshaled into float64.
@@ -77,7 +77,7 @@ func TestBug_C2_CodecInt64Precision(t *testing.T) {
 		t.Fatalf("Precision lost! Expected %d, got %d", largeID, decodedPayload.ID)
 	}
 
-	t.Logf("Bug C2 fixed: large int64 %d preserved exactly", decodedPayload.ID)
+	t.Logf("large int64 %d preserved exactly", decodedPayload.ID)
 }
 
 func TestCodecDecodeV2NormalizesAttemptSemantics(t *testing.T) {

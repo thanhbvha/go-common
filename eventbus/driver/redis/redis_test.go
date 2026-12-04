@@ -12,7 +12,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func TestDelayDisabledTopologyDoesNotStartSweeper(t *testing.T) {
@@ -102,8 +102,15 @@ func TestEnsureTopologyReconcilesMissingAggregateCapacityCounters(t *testing.T) 
 	admissionCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	err := backend.Publish(admissionCtx, topo, transport.Message{Payload: []byte("must-wait")})
 	cancel()
-	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "capacity counters are initializing") {
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("concurrent admission error = %v", err)
+	}
+	state, stateErr := rc.HGet(ctx, backend.metadataKey(topo), "capacity_state").Result()
+	if stateErr != nil || !strings.HasPrefix(state, "initializing:") {
+		t.Fatalf("capacity_state during blocked admission = %q, %v", state, stateErr)
+	}
+	if length, lenErr := rc.XLen(ctx, backend.streamKey(topo)).Result(); lenErr != nil || length != 2 {
+		t.Fatalf("blocked admission wrote to the stream: len=%d, %v", length, lenErr)
 	}
 	close(hook.release)
 	if err := <-ensureDone; err != nil {

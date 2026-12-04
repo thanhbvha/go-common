@@ -12,21 +12,21 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gofiber/fiber/v2"
 	"github.com/labstack/echo/v4"
-	"github.com/thanhbvha/go-common/examples/graphql/graph"
-	common_graphql "github.com/thanhbvha/go-common/graphql"
-	echoadapter "github.com/thanhbvha/go-common/graphql/adapter/echo"
-	fiberadapter "github.com/thanhbvha/go-common/graphql/adapter/fiber"
-	ginadapter "github.com/thanhbvha/go-common/graphql/adapter/gin"
-	common_logger "github.com/thanhbvha/go-common/logger"
-	echolog "github.com/thanhbvha/go-common/logger/middleware/echo"
-	fiberlog "github.com/thanhbvha/go-common/logger/middleware/fiber"
-	ginlog "github.com/thanhbvha/go-common/logger/middleware/gin"
-	nethttplog "github.com/thanhbvha/go-common/logger/middleware/nethttp"
-	"github.com/thanhbvha/go-common/utils/graceful"
-	echomw "github.com/thanhbvha/go-common/web/middleware/echo"
-	fibermw "github.com/thanhbvha/go-common/web/middleware/fiber"
-	ginmw "github.com/thanhbvha/go-common/web/middleware/gin"
-	nethttpmw "github.com/thanhbvha/go-common/web/middleware/nethttp"
+	"github.com/thanhbvha/go-common/v2/examples/graphql/graph"
+	common_graphql "github.com/thanhbvha/go-common/v2/graphql"
+	echoadapter "github.com/thanhbvha/go-common/v2/graphql/adapter/echo"
+	fiberadapter "github.com/thanhbvha/go-common/v2/graphql/adapter/fiber"
+	ginadapter "github.com/thanhbvha/go-common/v2/graphql/adapter/gin"
+	common_logger "github.com/thanhbvha/go-common/v2/logger"
+	echolog "github.com/thanhbvha/go-common/v2/logger/middleware/echo"
+	fiberlog "github.com/thanhbvha/go-common/v2/logger/middleware/fiber"
+	ginlog "github.com/thanhbvha/go-common/v2/logger/middleware/gin"
+	nethttplog "github.com/thanhbvha/go-common/v2/logger/middleware/nethttp"
+	"github.com/thanhbvha/go-common/v2/utils/graceful"
+	echomw "github.com/thanhbvha/go-common/v2/web/middleware/echo"
+	fibermw "github.com/thanhbvha/go-common/v2/web/middleware/fiber"
+	ginmw "github.com/thanhbvha/go-common/v2/web/middleware/gin"
+	nethttpmw "github.com/thanhbvha/go-common/v2/web/middleware/nethttp"
 )
 
 var development bool
@@ -35,6 +35,7 @@ func main() {
 	flag.BoolVar(&development, "development", false, "Enable Playground and introspection for local development")
 	stack := flag.String("stack", "nethttp", "HTTP stack: nethttp, fiber, gin, or echo")
 	flag.Parse()
+	authManager = mustAuthManager(os.Getenv("AUTH_JWT_SECRET"))
 
 	// Initialize standard logger from go-common
 	l := common_logger.New(common_logger.Options{
@@ -62,7 +63,9 @@ func main() {
 // ---------------------------------------------------------
 // Helper: Setup core GraphQL Server
 // ---------------------------------------------------------
-func setupCoreGraphQL() *common_graphql.Server {
+// The returned handler is the bounded core wrapped by optionalAuth; every stack
+// mounts it, so authentication behaves identically on all of them.
+func setupCoreGraphQL() http.Handler {
 	cfg := graph.Config{Resolvers: &graph.Resolver{}}
 	cfg.Complexity.Query.Users = graph.ListCost
 	cfg.Complexity.Query.Posts = graph.ListCost
@@ -76,7 +79,7 @@ func setupCoreGraphQL() *common_graphql.Server {
 	if err != nil {
 		panic(err)
 	}
-	return coreSrv
+	return optionalAuth(authManager)(coreSrv)
 }
 
 // =====================================================================
@@ -115,6 +118,9 @@ func newNetHTTPHandler() http.Handler {
 	mux.Handle("/query", coreSrv)
 	if development {
 		mux.Handle("/", common_graphql.PlaygroundHandler("GraphQL API", "/query"))
+		if authManager != nil {
+			mux.HandleFunc("/dev/token", devTokenHandler(authManager))
+		}
 	}
 	return nethttplog.RequestIDMiddleware(nethttplog.Middleware(nethttpmw.Recover(nethttpmw.Telemetry("GraphQL HTTP")(mux))))
 }
@@ -236,6 +242,9 @@ func newFiberApp() *fiber.App {
 	app.All("/query", gqlHandler)
 	if development {
 		app.Get("/", playgroundHandler)
+		if authManager != nil {
+			app.Post("/dev/token", fiberadapter.PlaygroundHandler(devTokenHandler(authManager)))
+		}
 	}
 
 	return app
@@ -263,6 +272,9 @@ func newGinRouter() *gin.Engine {
 	r.Any("/query", gqlHandler)
 	if development {
 		r.GET("/", playgroundHandler)
+		if authManager != nil {
+			r.POST("/dev/token", ginadapter.PlaygroundHandler(devTokenHandler(authManager)))
+		}
 	}
 
 	return r
@@ -294,6 +306,9 @@ func newEchoRouter() *echo.Echo {
 	e.Any("/query", gqlHandler)
 	if development {
 		e.GET("/", playgroundHandler)
+		if authManager != nil {
+			e.POST("/dev/token", echoadapter.PlaygroundHandler(devTokenHandler(authManager)))
+		}
 	}
 
 	return e

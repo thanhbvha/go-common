@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/registry"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/registry"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 const (
@@ -118,9 +118,6 @@ func (h *memoryDelayHeap) Pop() any {
 
 var (
 	_ transport.Transport               = (*memoryTransport)(nil)
-	_ transport.Deduper                 = (*memoryTransport)(nil)
-	_ transport.TopologyDeduper         = (*memoryTransport)(nil)
-	_ transport.PublicationDeduper      = (*memoryTransport)(nil)
 	_ transport.DLQAdmin                = (*memoryTransport)(nil)
 	_ transport.StatsReader             = (*memoryTransport)(nil)
 	_ transport.SubscriptionStatsReader = (*memoryTransport)(nil)
@@ -534,62 +531,8 @@ func (m *memoryTransport) requeueSession(topologyName, groupName string, session
 	}
 }
 
-func (m *memoryTransport) Reserve(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	return m.reserve(ctx, key, ttl)
-}
-
-func (m *memoryTransport) Release(ctx context.Context, key string) error {
-	return m.release(ctx, key)
-}
-
-func (m *memoryTransport) ReserveTopology(ctx context.Context, topo transport.Topology, key string, ttl time.Duration) (bool, error) {
-	return m.reserve(ctx, memoryDedupeKey(topo, key), ttl)
-}
-
-func (m *memoryTransport) ReleaseTopology(ctx context.Context, topo transport.Topology, key string) error {
-	return m.release(ctx, memoryDedupeKey(topo, key))
-}
-
-func (m *memoryTransport) reserve(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if key == "" || ttl <= 0 {
-		return false, fmt.Errorf("memory: dedupe key and positive TTL required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return false, errMemoryClosed
-	}
-	now := time.Now()
-	if record, exists := m.dedupes[key]; exists && now.Before(record.expires) {
-		return false, nil
-	}
-	m.dedupes[key] = memoryDedupe{expires: now.Add(ttl), state: transport.DedupeReservationPending}
-	return true, nil
-}
-
-func (m *memoryTransport) release(ctx context.Context, key string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return errMemoryClosed
-	}
-	delete(m.dedupes, key)
-	return nil
-}
-
 func memoryDedupeKey(topo transport.Topology, key string) string {
 	return topo.Name() + "\x00" + key
-}
-
-func (m *memoryTransport) BeginPublication(ctx context.Context, topo transport.Topology, key, reservationID string, ttl time.Duration) (transport.DedupeReservationState, error) {
-	reservation, err := m.BeginPublicationWithResult(ctx, topo, key, reservationID, ttl)
-	return reservation.State, err
 }
 
 func (m *memoryTransport) BeginPublicationWithResult(ctx context.Context, topo transport.Topology, key, reservationID string, ttl time.Duration) (transport.PublicationReservation, error) {
@@ -916,13 +859,14 @@ func (d *memoryDelivery) Settle(ctx context.Context, decision transport.Decision
 				failedAt = time.Now()
 			}
 			reason, lastError := transport.NormalizeDecisionMetadata(decision)
-			if len(msg.Payload)+len(reason)+len(lastError) > transport.MaxEncodedDLQRecordBytes {
+			detail := transport.SanitizeDLQDetail(decision.Detail)
+			if len(msg.Payload)+len(reason)+len(lastError)+len(detail) > transport.MaxEncodedDLQRecordBytes {
 				return fmt.Errorf("memory: encoded DLQ record exceeds %d bytes", transport.MaxEncodedDLQRecordBytes)
 			}
 			m.dlqSeq++
 			m.dlqs[name] = append(m.dlqs[name], transport.DeadLetter{
 				ID: strconv.FormatUint(m.dlqSeq, 10), Message: msg,
-				Reason: reason, LastError: lastError, Attempts: decision.Attempts, FailedAt: failedAt,
+				Reason: reason, LastError: lastError, Detail: detail, Attempts: decision.Attempts, FailedAt: failedAt,
 				Source: d.topologyName, SourceGroup: d.group, SourcePosition: strconv.FormatUint(d.id, 10),
 			})
 			m.ackSourceLocked(d)

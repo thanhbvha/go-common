@@ -5,13 +5,14 @@ package nats
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	gonats "github.com/nats-io/nats.go"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func TestDedupeIsTopologyScopedAndHonorsPerReservationTTL(t *testing.T) {
@@ -33,25 +34,33 @@ func TestDedupeIsTopologyScopedAndHonorsPerReservationTTL(t *testing.T) {
 	}
 	now := time.Unix(1_700_000_000, 0)
 	backend.now = func() time.Time { return now }
-	for _, topo := range topologies {
-		if ok, err := backend.ReserveTopology(ctx, topo, "same", time.Second); err != nil || !ok {
-			t.Fatalf("first reservation for %+v = %v, %v", topo, ok, err)
+	begin := func(topo transport.Topology, owner string, ttl time.Duration) transport.DedupeReservationState {
+		t.Helper()
+		reservation, err := backend.BeginPublicationWithResult(ctx, topo, "same", owner, ttl)
+		if err != nil {
+			t.Fatalf("begin %s for %+v: %v", owner, topo, err)
 		}
-		if ok, err := backend.ReserveTopology(ctx, topo, "same", time.Minute); err != nil || ok {
-			t.Fatalf("duplicate reservation for %+v = %v, %v", topo, ok, err)
+		return reservation.State
+	}
+	for index, topo := range topologies {
+		if state := begin(topo, fmt.Sprintf("a-%d", index), time.Second); state != transport.DedupeReservationAcquired {
+			t.Fatalf("first reservation for %+v = %d", topo, state)
+		}
+		if state := begin(topo, fmt.Sprintf("b-%d", index), time.Minute); state == transport.DedupeReservationAcquired {
+			t.Fatalf("duplicate reservation for %+v acquired", topo)
 		}
 	}
 	now = now.Add(time.Second)
-	for _, topo := range topologies {
-		if ok, err := backend.ReserveTopology(ctx, topo, "same", 5*time.Minute); err != nil || !ok {
-			t.Fatalf("expired reservation for %+v = %v, %v", topo, ok, err)
+	for index, topo := range topologies {
+		if state := begin(topo, fmt.Sprintf("c-%d", index), 5*time.Minute); state != transport.DedupeReservationAcquired {
+			t.Fatalf("expired reservation for %+v = %d", topo, state)
 		}
 	}
-	if err := backend.ReleaseTopology(ctx, topologies[0], "same"); err != nil {
+	if err := backend.AbortPublication(ctx, topologies[0], "same", "c-0"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := backend.ReserveTopology(ctx, topologies[0], "same", time.Minute); err != nil || !ok {
-		t.Fatalf("released reservation = %v, %v", ok, err)
+	if state := begin(topologies[0], "d-0", time.Minute); state != transport.DedupeReservationAcquired {
+		t.Fatalf("aborted reservation = %d", state)
 	}
 }
 
@@ -66,7 +75,7 @@ func TestExpiredDedupeReservationHasSingleCASWinner(t *testing.T) {
 	}
 	now := time.Unix(1_700_000_000, 0)
 	backend.now = func() time.Time { return now }
-	if ok, err := backend.ReserveTopology(ctx, topo, "same", time.Second); err != nil || !ok {
+	if reservation, err := backend.BeginPublicationWithResult(ctx, topo, "same", "initial", time.Second); err != nil || reservation.State != transport.DedupeReservationAcquired {
 		t.Fatal("initial reservation failed")
 	}
 	now = now.Add(time.Second)
@@ -75,12 +84,12 @@ func TestExpiredDedupeReservationHasSingleCASWinner(t *testing.T) {
 	results := make(chan bool, contenders)
 	errs := make(chan error, contenders)
 	var wg sync.WaitGroup
-	for range contenders {
+	for index := range contenders {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok, err := backend.ReserveTopology(ctx, topo, "same", time.Minute)
-			results <- ok
+			reservation, err := backend.BeginPublicationWithResult(ctx, topo, "same", fmt.Sprintf("contender-%d", index), time.Minute)
+			results <- reservation.State == transport.DedupeReservationAcquired
 			errs <- err
 		}()
 	}
@@ -127,12 +136,12 @@ func TestDedupeDistinguishesCorruptionAndInfrastructureFailureFromDuplicate(t *t
 	if _, err := kv.Put(dedupeStorageKey(&topo, "corrupt"), []byte("not-a-timestamp")); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := backend.ReserveTopology(ctx, topo, "corrupt", time.Minute); err == nil || ok {
-		t.Fatalf("corrupt reservation = %v, %v; want infrastructure/data error", ok, err)
+	if reservation, err := backend.BeginPublicationWithResult(ctx, topo, "corrupt", "owner", time.Minute); err == nil || reservation.State == transport.DedupeReservationAcquired {
+		t.Fatalf("corrupt reservation = %+v, %v; want infrastructure/data error", reservation, err)
 	}
 	nc.Close()
-	if ok, err := backend.ReserveTopology(ctx, topo, "unavailable", time.Minute); err == nil || ok {
-		t.Fatalf("closed connection reservation = %v, %v; want infrastructure error", ok, err)
+	if reservation, err := backend.BeginPublicationWithResult(ctx, topo, "unavailable", "owner", time.Minute); err == nil || reservation.State == transport.DedupeReservationAcquired {
+		t.Fatalf("closed connection reservation = %+v, %v; want infrastructure error", reservation, err)
 	}
 }
 
@@ -156,11 +165,13 @@ func TestPublicationDedupeRequiresConfirmedState(t *testing.T) {
 	}
 	defer backend.Close(context.Background())
 
-	state, err := backend.BeginPublication(ctx, topo, "same", "owner-1", time.Minute)
+	reservation, err := backend.BeginPublicationWithResult(ctx, topo, "same", "owner-1", time.Minute)
+	state := reservation.State
 	if err != nil || state != transport.DedupeReservationAcquired {
 		t.Fatalf("begin = %d, %v", state, err)
 	}
-	state, err = backend.BeginPublication(ctx, topo, "same", "owner-2", time.Minute)
+	reservation, err = backend.BeginPublicationWithResult(ctx, topo, "same", "owner-2", time.Minute)
+	state = reservation.State
 	if err != nil || state != transport.DedupeReservationPending {
 		t.Fatalf("pending = %d, %v", state, err)
 	}
@@ -170,7 +181,8 @@ func TestPublicationDedupeRequiresConfirmedState(t *testing.T) {
 	if err := backend.ConfirmPublication(ctx, topo, "same", "owner-1"); err != nil {
 		t.Fatal(err)
 	}
-	state, err = backend.BeginPublication(ctx, topo, "same", "owner-3", time.Minute)
+	reservation, err = backend.BeginPublicationWithResult(ctx, topo, "same", "owner-3", time.Minute)
+	state = reservation.State
 	if err != nil || state != transport.DedupeReservationPublished {
 		t.Fatalf("published = %d, %v", state, err)
 	}

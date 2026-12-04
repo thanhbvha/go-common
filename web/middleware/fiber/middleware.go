@@ -16,11 +16,11 @@ import (
 	"net/http"
 
 	"github.com/gofiber/fiber/v2"
-	panicrecovery "github.com/thanhbvha/go-common/recovery"
-	"github.com/thanhbvha/go-common/telemetry"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/web/middleware/internal/recoveryhttp"
-	"github.com/thanhbvha/go-common/xerrors"
+	panicrecovery "github.com/thanhbvha/go-common/v2/recovery"
+	"github.com/thanhbvha/go-common/v2/telemetry"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/web/middleware/internal/recoveryhttp"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -49,7 +49,7 @@ func Telemetry(operationName string) fiber.Handler {
 			headers.Add(string(key), string(value))
 		})
 		parentCtx := telemetry.ExtractHTTPHeaders(c.UserContext(), headers)
-		ctx, span := telemetry.StartServerSpan(parentCtx, operationName+" "+c.Path())
+		ctx, span := telemetry.StartServerSpan(parentCtx, operationName)
 		completed := false
 		defer func() {
 			if !completed {
@@ -59,20 +59,20 @@ func Telemetry(operationName string) fiber.Handler {
 			span.End()
 		}()
 
-		// Add basic HTTP attributes
-		attrs := []attribute.KeyValue{
-			attribute.String("http.method", c.Method()),
-			attribute.String("http.url", c.OriginalURL()),
-			attribute.String("http.client_ip", c.IP()),
-		}
+		// Add basic HTTP attributes (unsampled spans drop them; skip building).
+		if span.IsRecording() {
+			attrs := []attribute.KeyValue{
+				attribute.String("http.method", c.Method()),
+			}
 
-		if reqID, ok := ctxkey.GetRequestID(ctx); ok {
-			attrs = append(attrs, attribute.String("http.request_id", reqID))
-		} else if reqID, ok := c.Locals("request_id").(string); ok {
-			attrs = append(attrs, attribute.String("http.request_id", reqID))
-		}
+			if reqID, ok := ctxkey.GetRequestID(ctx); ok {
+				attrs = append(attrs, attribute.String("http.request_id", reqID))
+			} else if reqID, ok := c.Locals("request_id").(string); ok {
+				attrs = append(attrs, attribute.String("http.request_id", reqID))
+			}
 
-		telemetry.SetAttributes(span, attrs...)
+			telemetry.SetAttributes(span, attrs...)
+		}
 
 		// Inject the new trace context back into the fiber request
 		// so that downstream handlers and DB calls can use it.
@@ -82,11 +82,16 @@ func Telemetry(operationName string) fiber.Handler {
 		// Continue processing the request
 		err = c.Next()
 		completed = true
+		if route := c.Route().Path; route != "" {
+			span.SetName(operationName + " " + route)
+			span.SetAttributes(attribute.String("http.route", route))
+		}
 
 		// Record correct status code (handle Fiber errors that haven't been processed by the global error handler yet)
 		statusCode := c.Response().StatusCode()
 		if err != nil {
-			if e, ok := err.(*fiber.Error); ok {
+			var e *fiber.Error
+			if errors.As(err, &e) {
 				statusCode = e.Code
 			} else {
 				// Safely extracts HTTP status from xerrors, defaults to 500
@@ -97,7 +102,7 @@ func Telemetry(operationName string) fiber.Handler {
 		telemetry.SetAttributes(span, attribute.Int("http.status_code", statusCode))
 
 		if err != nil {
-			telemetry.RecordError(span, err)
+			recoveryhttp.RecordSpanError(span, err, "HTTP request failed")
 			return err
 		}
 

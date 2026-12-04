@@ -6,6 +6,7 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -46,25 +47,33 @@ func SetJSON[T any](ctx context.Context, c Cache, key string, value T, ttl time.
 // GetOrSetJSON retrieves a value from cache; on miss, calls fetch() to compute
 // the value, stores it, and returns it. Useful for the cache-aside pattern.
 //
+// A miss is any error matching ErrNotFound, or a cached value that no longer
+// decodes into T (for example after a field changed type). The latter is
+// replaced by the fetched value instead of failing until the entry expires.
+// Concurrent misses each call fetch; this does not deduplicate them.
+//
 // Example:
 //
 //	user, err := cache.GetOrSetJSON(ctx, myCache, "user:123", 5*time.Minute, func() (*User, error) {
 //	    return userRepo.FindByID(ctx, 123)
 //	})
 func GetOrSetJSON[T any](ctx context.Context, c Cache, key string, ttl time.Duration, fetch func() (T, error)) (T, error) {
-	var dest T
-	err := GetJSON(ctx, c, key, &dest)
+	var zero T
+	raw, err := c.Get(ctx, key)
 	if err == nil {
-		return dest, nil // cache hit
-	}
-	if err != ErrNotFound {
-		return dest, err // unexpected error
+		var dest T
+		if json.Unmarshal([]byte(raw), &dest) == nil {
+			return dest, nil // cache hit
+		}
+		// Undecodable entry: fall through and overwrite it below.
+	} else if !errors.Is(err, ErrNotFound) {
+		return zero, err // unexpected error
 	}
 
 	// Cache miss — fetch from source
 	value, err := fetch()
 	if err != nil {
-		return dest, err
+		return zero, err
 	}
 
 	// Store in cache (best-effort, don't fail on cache write error)

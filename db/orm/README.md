@@ -205,8 +205,8 @@ serializers must be pure; hooks are trusted and can change values after estimati
 so the driver remains the final packet-size guard.
 CreateMany and UpsertMany are
 atomic across batches. Ignore generated IDs/model mutations after any error;
-in-memory values cannot be rolled back. Unbounded FindAll, Distinct, Pluck,
-RawQuery and Aggregate wrappers were removed. Use typed application repositories
+in-memory values cannot be rolled back. The repository has no unbounded FindAll,
+Distinct, Pluck, RawQuery or Aggregate helpers. Use typed application repositories
 with explicit query limits for those workloads. Large imports should split input
 upstream and choose transaction sizes appropriate to the job. MaxBulkRows defaults
 to 10,000, with an explicit configurable ceiling of 1,000,000. Oversized slices
@@ -356,8 +356,8 @@ be sanitized by callers.
 
 Open never runs AutoMigrate. Deploy versioned SQL through a separate migration
 job; use an expand/backfill/contract rollout and plan rollback before destructive
-schema changes. `db/migration` currently wraps Goose global configuration, so run
-it in a dedicated process rather than configuring different dialects concurrently.
+schema changes. Each `db/migration` manager is instance-scoped; still run one
+dedicated migration job per database.
 The runnable SQLite example uses AutoMigrate only for its disposable schema.
 
 From the repository root:
@@ -392,11 +392,11 @@ with your schema, indexes, replica count and traffic, and define latency/error
 budgets plus alerts on connection wait time. TLS-specific deployment behavior and
 database failover need environment-specific staging checks.
 
-## Breaking replacement
+## Upgrading from v1
 
-This module had no published consumer contract; obsolete APIs were removed:
+v1 APIs map to v2 as follows:
 
-| Previous API | Replacement |
+| v1 API | v2 replacement |
 | --- | --- |
 | New(Config) | Open(ctx, Config) returning an owning Client |
 | Config.Dialector / Config.Postgres | Config.Backend with explicit adapter options |
@@ -410,5 +410,9 @@ This module had no published consumer contract; obsolete APIs were removed:
 | Implicit UpdateAll upserts | UpsertMany with explicit UpsertPolicy |
 | Unbounded/raw/aggregate repository helpers | Typed application queries via native DB |
 
-There is no silent compatibility shim. Update imports/call sites against the new
-contracts before introducing this module to services.
+Update imports to `github.com/thanhbvha/go-common/v2` and call sites against
+these contracts before upgrading a service.
+
+For database writes that must eventually publish an event, see the
+[outbox and inbox recipe](../OUTBOX.md). A broker publication does not join an ORM
+transaction. Use stable business keys to reconcile unknown commit outcomes.

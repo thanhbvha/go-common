@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -33,7 +32,6 @@ const (
 	MessageTypeUserLeave    = "user_leave"
 	MessageTypeShardCreate  = "shard_create"
 	MessageTypeShardDestroy = "shard_destroy"
-	MessageTypeNodeStatus   = "node_status"
 )
 
 // CrossNodeMessage represents the payload wrapper sent between different cluster nodes.
@@ -99,31 +97,9 @@ type Manager interface {
 	NotifyShardCreate(shardID string) error
 	NotifyShardDestroy(shardID string) error
 
-	SendNodeStatus(data map[string]interface{}) error
 	GetNodeID() string
 	GetStats() map[string]interface{}
 	Shutdown() error
-}
-
-var (
-	globalManager Manager
-	managerOnce   sync.Once
-)
-
-// SetGlobalManager allows setting a custom PubSub manager (e.g., Redis or NATS) before starting the server.
-func SetGlobalManager(m Manager) {
-	globalManager = m
-}
-
-// GetGlobalManager returns the singleton instance of the pubsub manager.
-// If it hasn't been initialized via SetGlobalManager, it returns a NoopManager to allow single-node operation without external dependencies.
-func GetGlobalManager() Manager {
-	managerOnce.Do(func() {
-		if globalManager == nil {
-			globalManager = NewNoopManager()
-		}
-	})
-	return globalManager
 }
 
 // NoopManager is a default implementation of Manager that does nothing.
@@ -158,7 +134,6 @@ func (m *NoopManager) NotifyUserJoin(shardID, userID, clientIP string) error { r
 func (m *NoopManager) NotifyUserLeave(shardID, userID string) error          { return nil }
 func (m *NoopManager) NotifyShardCreate(shardID string) error                { return nil }
 func (m *NoopManager) NotifyShardDestroy(shardID string) error               { return nil }
-func (m *NoopManager) SendNodeStatus(data map[string]interface{}) error      { return nil }
 func (m *NoopManager) GetNodeID() string                                     { return m.nodeID }
 func (m *NoopManager) GetStats() map[string]interface{}                      { return nil }
 func (m *NoopManager) Shutdown() error                                       { return nil }

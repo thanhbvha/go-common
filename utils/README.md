@@ -28,8 +28,18 @@ if err != nil {
 ```
 
 `EncryptChaCha20` and `DecryptChaCha20` provide the same contract with
-ChaCha20-Poly1305. Decryption authentication failures match
-`crypt.ErrAuthenticationFailed` through `errors.Is`.
+ChaCha20-Poly1305. Both ciphers share one implementation, so they behave the
+same. Match failures with `errors.Is`:
+
+| Error | Cause |
+| --- | --- |
+| `crypt.ErrInvalidKeySize` | The key is not exactly 32 bytes. |
+| `crypt.ErrCiphertextTooShort` | The input is shorter than the 12-byte nonce. |
+| `crypt.ErrAuthenticationFailed` | Wrong key, wrong AAD, or modified data. |
+
+`GenerateKey32`, `GenerateRandomBytes` and `GenerateRandomString` (hex, twice
+the byte length) use `crypto/rand`. A negative length returns
+`crypt.ErrInvalidLength`.
 
 Passwords use Argon2id with bounded parsing and OWASP's 19 MiB, two-iteration,
 single-lane baseline:
@@ -50,9 +60,7 @@ returns true. Fast digest helpers are available for checksums and signatures:
 `HashSHA256`, `HashSHA512`, `HashSHA3_256`, and `HashBLAKE2b`. They are not
 password hash functions.
 
-AES-CBC, MD5, and SHA-1 helpers were removed. Existing legacy data should be
-migrated at its owning boundary instead of reintroducing unauthenticated or
-collision-prone primitives here.
+The module has no AES-CBC, MD5 or SHA-1 helpers.
 
 ## Context values
 
@@ -72,7 +80,7 @@ separate from the private context keys.
 
 `utils/graceful` runs hooks once in reverse registration order. All hooks share
 one timeout. Errors and recovered hook panics are joined and returned to the
-caller.
+caller; a panic becomes an error with a bounded message.
 
 ```go
 shutdown := graceful.NewShutdown(15 * time.Second)
@@ -93,6 +101,13 @@ if err := shutdown.Wait(); err != nil {
 the result of the first execution. Hooks must honor context cancellation;
 shutdown cannot forcibly stop a blocking function.
 
+Signal handling is released as soon as the first SIGINT or SIGTERM arrives, so a
+second signal uses Go's default behavior and ends the process. One hook that
+ignores its context therefore cannot block the process forever.
+
+Use `graceful` only in standalone programs. A service built on `foundation.App`
+must not use it, because Foundation owns the lifecycle and signals.
+
 ## Slices and strings
 
 `utils/slice` provides stable `Unique`, `Filter`, and `Map`. It preserves nil
@@ -105,8 +120,10 @@ even := slice.Filter(unique, func(value int) bool { return value%2 == 0 })
 labels := slice.Map(even, strconv.Itoa)
 ```
 
-`utils/str.Random` returns a cryptographically secure alphanumeric string and
-propagates entropy-source failures:
+`utils/str.Random` returns a cryptographically secure alphanumeric string.
+The `error` result only reports a negative length: since Go 1.24 `crypto/rand`
+never returns an error and crashes the process if the system entropy source
+fails, so the `crypt` and `str` helpers have no error path for it.
 
 ```go
 referenceID, err := str.Random(16)
@@ -116,5 +133,16 @@ if err != nil {
 slug := str.Slugify("Xin chào Việt Nam")
 ```
 
-Negative random lengths return an error. `Slugify` transliterates Unicode text
-using `github.com/gosimple/slug`.
+Negative random lengths return `str.ErrInvalidLength`. `Slugify` transliterates
+Unicode text using `github.com/gosimple/slug`.
+
+## Examples
+
+[`examples/utils`](../examples/utils/README.md) is a runnable program with one
+file per package. It covers each success path and the failures callers must
+handle, and has a test:
+
+```bash
+go run ./examples/utils
+go test -race -count=1 ./utils/... ./examples/utils
+```

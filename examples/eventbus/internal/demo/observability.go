@@ -3,15 +3,16 @@ package demo
 import (
 	"context"
 	"io"
+	"log/slog"
 	"sync"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	commonlogger "github.com/thanhbvha/go-common/logger"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	commonlogger "github.com/thanhbvha/go-common/v2/logger"
 )
 
 type Logger struct {
-	base   *commonlogger.Logger
+	base   *slog.Logger
 	closer *commonlogger.Logger
 	silent bool
 }
@@ -41,14 +42,18 @@ func (l *Logger) write(level, message string, args ...any) {
 		l.base.Warn(message, args...)
 	case "ERROR":
 		l.base.Error(message, args...)
+	case "DEBUG":
+		l.base.Debug(message, args...)
 	default:
 		l.base.Info(message, args...)
 	}
 }
 
+func (l *Logger) Debug(message string, args ...any)      { l.write("DEBUG", message, args...) }
 func (l *Logger) Info(message string, args ...any)       { l.write("INFO", message, args...) }
 func (l *Logger) Warn(message string, args ...any)       { l.write("WARN", message, args...) }
 func (l *Logger) Error(message string, args ...any)      { l.write("ERROR", message, args...) }
+func (l *Logger) DebugAsync(message string, args ...any) { l.Debug(message, args...) }
 func (l *Logger) InfoAsync(message string, args ...any)  { l.Info(message, args...) }
 func (l *Logger) WarnAsync(message string, args ...any)  { l.Warn(message, args...) }
 func (l *Logger) ErrorAsync(message string, args ...any) { l.Error(message, args...) }

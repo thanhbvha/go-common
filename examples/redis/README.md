@@ -17,7 +17,7 @@ This module includes three independent handler functions demonstrating different
   - `SentinelAddrs`, `MasterName`: For Sentinel mode.
   - `MaxConnRetries`: Ensures the application doesn't panic on transient connection issues.
 
-## 🚨 Best Practices for AI/Developers
+## Best Practices
 - **Initialization**: Use `redis.New(cfg)` and then `err := client.Connect(ctx)`. Avoid using `redis.MustConnect()` in production APIs to prevent panic on boot if Redis is temporarily unreachable.
-- **Global Instance**: After a successful connection, always call `redis.SetDefault(client)`. This makes the connection pool globally accessible to caching layers and queues.
-- **Graceful Shutdown (CRITICAL)**: **ALWAYS** call `defer redis.Close()` immediately after setting the default. This flushes the connections and stops background health-check goroutines safely.
+- **Global Instance**: `redis.SetDefault(client)` is optional; prefer passing the client explicitly (as `cache` and `ratelimit` require). The EventBus Redis driver can fall back to `redis.Default()`.
+- **Graceful Shutdown**: Call `client.Close()` (or `redis.Close()` for the default) at shutdown, after stopping the work that uses it. It stops the health checker and closes the pool; `Close` is terminal.

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func (t *redisTransport) ValidateTopology(topology transport.Topology) error {
@@ -23,7 +23,7 @@ func (t *redisTransport) validateTopologyOptions(topology transport.Topology, re
 				return fmt.Errorf("redis: %s must be %q on event topologies", key, redisTargetedLayoutV1)
 			}
 		case "redis.maxlen":
-			return fmt.Errorf("redis: redis.maxlen is unsafe for durable ready streams and is no longer supported")
+			return fmt.Errorf("redis: redis.maxlen is not supported: trimming durable ready streams can drop undelivered messages; use redis.max_ready_entries")
 		case "redis.dlq_maxlen", "redis.batch_size", "redis.max_ready_entries",
 			"redis.max_delayed_entries", "redis.max_dlq_entries", "redis.retention_batch_size":
 			v, ok := value.(int64)

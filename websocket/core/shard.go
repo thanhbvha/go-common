@@ -8,12 +8,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
-	"github.com/thanhbvha/go-common/logger"
-	panicrecovery "github.com/thanhbvha/go-common/recovery"
-	"github.com/thanhbvha/go-common/websocket/internal/wsrecovery"
-	"github.com/thanhbvha/go-common/websocket/pool"
-	"github.com/thanhbvha/go-common/websocket/pubsub"
+	"github.com/gorilla/websocket"
+	"github.com/thanhbvha/go-common/v2/logger"
+	panicrecovery "github.com/thanhbvha/go-common/v2/recovery"
+	"github.com/thanhbvha/go-common/v2/websocket/internal/wsrecovery"
+	"github.com/thanhbvha/go-common/v2/websocket/pool"
+	"github.com/thanhbvha/go-common/v2/websocket/pubsub"
+	"github.com/thanhbvha/go-common/v2/websocket/routing"
 )
 
 const (
@@ -58,6 +61,7 @@ type Shard struct {
 	incomingMessage   chan *EventMessage
 	mu                sync.RWMutex
 	connectionCount   int64
+	admitting         atomic.Int64 // admissions that picked this shard but have not registered yet
 	ctx               context.Context
 	cancel            context.CancelFunc
 	name              string // Shard unique identifier (e.g. "shard_0", "shard_1")
@@ -66,6 +70,7 @@ type Shard struct {
 	handlerSupervisor *HandlerSupervisor
 	stopOnce          sync.Once
 	shutdownOnce      sync.Once
+	shutdownErr       error
 	done              chan struct{}
 }
 
@@ -127,7 +132,7 @@ func (s *Shard) authorizer() Authorizer {
 	if configured, ok := s.coordinator.(interface{ GetAuthorizer() Authorizer }); ok {
 		return configured.GetAuthorizer()
 	}
-	return currentAuthorizer()
+	return allowAuthorizer{}
 }
 
 func (s *Shard) observer() Observer { return s.config.Observer }
@@ -174,7 +179,15 @@ func (s *Shard) SendToUser(userID string, message []byte) {
 	}
 }
 
-// SendToRoom transmits a message to all users subscribed to a specific room.
+// SendToRoom transmits a message to the members of a room that are connected to
+// this shard on this node.
+//
+// Deprecated: rooms are shard scoped. Adapters choose a connection's shard with
+// hash(userID), so members of one logical room normally live on different shards
+// and on different nodes, and this reaches only some of them. Room names are also
+// raw identifiers with no tenant namespace. Use routing.Router.SendToRoom, which
+// keys rooms by tenant and room and reaches every hosting node. Appropriate only
+// for a single-node deployment that places all members of a room on one shard.
 func (s *Shard) SendToRoom(roomID string, message []byte) {
 	message = bytes.Clone(message)
 	s.mu.RLock()
@@ -207,7 +220,14 @@ func (s *Shard) SendToRoom(roomID string, message []byte) {
 	}
 }
 
-// JoinRoom idempotently adds an active connection to a logical room.
+// JoinRoom serializes room operations per connection. Registry I/O never holds
+// shard or membership locks; an inactive connection cannot commit a late join.
+//
+// Membership is recorded on this shard, and with a Distributed gateway also in
+// the tenant-scoped routing registry. Only the registry side is visible across
+// shards and nodes, so deliver with routing.Router.SendToRoom in a cluster. The
+// shard-local side backs the deprecated Shard.SendToRoom and GetRoomSize, and
+// still enforces the per-connection room limit.
 func (s *Shard) JoinRoom(ctx context.Context, roomID string, conn *Connection) error {
 	if err := contextError(ctx); err != nil {
 		return err
@@ -215,57 +235,72 @@ func (s *Shard) JoinRoom(ctx context.Context, roomID string, conn *Connection) e
 	if roomID == "" || conn == nil {
 		return ErrConnectionInactive
 	}
-	select {
-	case <-s.ctx.Done():
-		return ErrShardStopped
-	default:
-	}
 	if err := s.authorizer().CanSubscribe(ctx, conn.identity, roomID); err != nil {
 		return ErrUnauthorized
 	}
+	conn.roomOperationMu.Lock()
+	defer conn.roomOperationMu.Unlock()
 	conn.roomsMu.Lock()
-	defer conn.roomsMu.Unlock()
-	if _, exists := conn.rooms[roomID]; !exists && len(conn.rooms) >= conn.config.MaxRoomsPerConnection {
-		return ErrRoomLimit
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, active := s.activeConns[conn]; !active || conn.IsClosed() {
-		delete(conn.rooms, roomID)
+	if _, active := s.activeConns[conn]; !active || conn.IsClosed() || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		conn.roomsMu.Unlock()
 		return ErrConnectionInactive
 	}
 	if _, joined := conn.rooms[roomID]; joined {
+		s.mu.Unlock()
+		conn.roomsMu.Unlock()
 		return nil
 	}
-	roomUsers, exists := s.chatRooms[roomID]
-	if !exists {
-		roomUsers = make(map[string]map[*Connection]struct{})
-		s.chatRooms[roomID] = roomUsers
+	if len(conn.rooms) >= conn.config.MaxRoomsPerConnection {
+		s.mu.Unlock()
+		conn.roomsMu.Unlock()
+		return ErrRoomLimit
 	}
-	userConns, exists := roomUsers[conn.userID]
-	if !exists {
-		userConns = make(map[*Connection]struct{})
-		roomUsers[conn.userID] = userConns
+	// Reserve capacity and local membership while the remote generation is joined.
+	if s.chatRooms[roomID] == nil {
+		s.chatRooms[roomID] = make(map[string]map[*Connection]struct{})
 	}
-	userConns[conn] = struct{}{}
+	if s.chatRooms[roomID][conn.userID] == nil {
+		s.chatRooms[roomID][conn.userID] = make(map[*Connection]struct{})
+	}
+	s.chatRooms[roomID][conn.userID][conn] = struct{}{}
 	conn.rooms[roomID] = struct{}{}
-	if gateway := s.config.Distributed; gateway != nil {
-		if err := gateway.JoinRoom(ctx, conn.routingLocation(), roomID); err != nil {
-			delete(userConns, conn)
-			if len(userConns) == 0 {
-				delete(roomUsers, conn.userID)
-			}
-			if len(roomUsers) == 0 {
-				delete(s.chatRooms, roomID)
-			}
-			delete(conn.rooms, roomID)
-			return err
+	s.mu.Unlock()
+	conn.roomsMu.Unlock()
+	gateway := s.config.Distributed
+	var err error
+	if gateway != nil {
+		err = gateway.JoinRoom(ctx, conn.routingLocation(), roomID)
+	}
+	conn.roomsMu.Lock()
+	s.mu.Lock()
+	_, active := s.activeConns[conn]
+	valid := active && !conn.IsClosed() && s.ctx.Err() == nil
+	if err != nil || !valid {
+		s.removeRoomLocked(roomID, conn)
+	}
+	s.mu.Unlock()
+	conn.roomsMu.Unlock()
+	if err != nil {
+		if !valid && errors.Is(err, routing.ErrStale) {
+			return ErrConnectionInactive
 		}
+		return err
+	}
+	if !valid {
+		if gateway != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = gateway.LeaveRoom(cleanup, conn.routingLocation(), roomID)
+			cancel()
+		}
+		return ErrConnectionInactive
 	}
 	return nil
 }
 
-// LeaveRoom idempotently removes a connection from a logical room.
+// LeaveRoom removes local membership before network I/O. A generation-fenced
+// remote cleanup failure is reported; session expiry remains the fallback.
 func (s *Shard) LeaveRoom(ctx context.Context, roomID string, conn *Connection) error {
 	if err := contextError(ctx); err != nil {
 		return err
@@ -273,31 +308,36 @@ func (s *Shard) LeaveRoom(ctx context.Context, roomID string, conn *Connection) 
 	if roomID == "" || conn == nil {
 		return nil
 	}
+	conn.roomOperationMu.Lock()
+	defer conn.roomOperationMu.Unlock()
 	conn.roomsMu.Lock()
-	defer conn.roomsMu.Unlock()
-	delete(conn.rooms, roomID)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	roomUsers, exists := s.chatRooms[roomID]
-	if !exists {
-		return nil
-	}
-	if userConns, exists := roomUsers[conn.userID]; exists {
-		delete(userConns, conn)
-		if len(userConns) == 0 {
-			delete(roomUsers, conn.userID)
-		}
-	}
-	if len(roomUsers) == 0 {
-		delete(s.chatRooms, roomID)
-	}
+	s.removeRoomLocked(roomID, conn)
+	s.mu.Unlock()
+	conn.roomsMu.Unlock()
 	if gateway := s.config.Distributed; gateway != nil {
 		return gateway.LeaveRoom(ctx, conn.routingLocation(), roomID)
 	}
 	return nil
 }
 
-// GetRoomSize returns the number of active physical connections in a room.
+// Caller owns conn.roomsMu and s.mu. Repeated removal is harmless.
+func (s *Shard) removeRoomLocked(roomID string, conn *Connection) {
+	delete(conn.rooms, roomID)
+	users := s.chatRooms[roomID]
+	if connections := users[conn.userID]; connections != nil {
+		delete(connections, conn)
+		if len(connections) == 0 {
+			delete(users, conn.userID)
+		}
+	}
+	if len(users) == 0 {
+		delete(s.chatRooms, roomID)
+	}
+}
+
+// GetRoomSize returns the number of active physical connections in a room on
+// this shard only; members on other shards or nodes are not counted.
 func (s *Shard) GetRoomSize(roomID string) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -339,7 +379,7 @@ func (s *Shard) Register(conn *Connection) bool {
 	}
 	select {
 	case <-s.ctx.Done():
-		conn.Close("Shard stopped")
+		conn.reject(websocket.CloseGoingAway, "Shard stopped")
 		return false
 	default:
 	}
@@ -435,7 +475,6 @@ func (s *Shard) Run() {
 	for {
 		select {
 		case <-s.ctx.Done():
-			s.shutdown(context.Background())
 			return
 		case ev := <-s.incomingMessage:
 			s.handleIncomingMessageEvent(ev)
@@ -454,7 +493,7 @@ func (s *Shard) handleRegister(conn *Connection) bool {
 	select {
 	case <-s.ctx.Done():
 		s.mu.Unlock()
-		conn.Close("Shard stopped")
+		conn.reject(websocket.CloseGoingAway, "Shard stopped")
 		return false
 	default:
 	}
@@ -462,7 +501,7 @@ func (s *Shard) handleRegister(conn *Connection) bool {
 		count := s.GetConnectionCount()
 		s.mu.Unlock()
 		logger.ErrorAsync("Shard at max capacity, rejecting connection", "shard", s.name, "count", count)
-		conn.Close("Shard at max capacity")
+		conn.reject(websocket.CloseTryAgainLater, "Shard at max capacity")
 		return false
 	}
 	s.activeConns[conn] = struct{}{}
@@ -582,10 +621,29 @@ func (s *Shard) shutdown(ctx context.Context) {
 
 		logger.InfoAsync("Shutting down Shard", "shard", s.name, "connections", len(connections))
 		for _, conn := range connections {
-			conn.Close("Shard shutdown")
+			conn.beginDrain()
 			s.releaseManagerConnection(conn)
 			s.observer().ConnectionClosed()
 		}
+		jobs := make(chan *Connection)
+		var drainers sync.WaitGroup
+		var errorMu sync.Mutex
+		for range min(32, len(connections)) {
+			drainers.Go(func() {
+				for conn := range jobs {
+					if err := conn.Drain(ctx); err != nil {
+						errorMu.Lock()
+						s.shutdownErr = errors.Join(s.shutdownErr, err)
+						errorMu.Unlock()
+					}
+				}
+			})
+		}
+		for _, conn := range connections {
+			jobs <- conn
+		}
+		close(jobs)
+		drainers.Wait()
 		// The maps above are detached, so pump cleanup cannot unregister these
 		// sessions. Explicitly clean the registry even for connections never Run.
 		// One shared budget bounds total broker work across the entire shard.
@@ -621,6 +679,10 @@ func (s *Shard) shutdown(ctx context.Context) {
 // broadcastToOtherNodes routes a broadcast payload to cluster nodes using Redis pubsub.
 // It matches signature parameters from the pubsub coordinator.
 func (s *Shard) broadcastToOtherNodes(message []byte) {
+	if !utf8.Valid(message) { // JSON would silently corrupt it; text frames only
+		logger.WarnAsync("Dropped non-UTF-8 cross-node broadcast", "shard", s.name)
+		return
+	}
 	pubsubManager := s.coordinator.GetPubSubManager()
 	data := map[string]interface{}{
 		"message": string(message),
@@ -630,8 +692,16 @@ func (s *Shard) broadcastToOtherNodes(message []byte) {
 	}
 }
 
-// BroadcastUserNotification sends a cross-node message to a specific user.
+// BroadcastUserNotification sends a cross-node message to a specific user over
+// legacy best-effort pub/sub.
+//
+// Deprecated: use routing.Router.SendToUser, which is tenant scoped and reports
+// per-session delivery outcomes.
 func (s *Shard) BroadcastUserNotification(userID string, message []byte) {
+	if !utf8.Valid(message) {
+		logger.WarnAsync("Dropped non-UTF-8 cross-node notification", "shard", s.name)
+		return
+	}
 	pubsubManager := s.coordinator.GetPubSubManager()
 	data := map[string]interface{}{
 		"message": string(message),
@@ -648,8 +718,17 @@ func (s *Shard) BroadcastUserNotification(userID string, message []byte) {
 	}
 }
 
-// BroadcastRoomMessage distributes a message to a specific room across different cluster nodes.
+// BroadcastRoomMessage publishes a room message to peer nodes over legacy
+// best-effort pub/sub. A peer delivers it only to members on its shard named
+// like this one, and this node is not included.
+//
+// Deprecated: use routing.Router.SendToRoom, which reaches every node hosting
+// the room, is tenant scoped and reports per-node delivery outcomes.
 func (s *Shard) BroadcastRoomMessage(roomID string, message []byte) {
+	if !utf8.Valid(message) {
+		logger.WarnAsync("Dropped non-UTF-8 cross-node room message", "shard", s.name)
+		return
+	}
 	pubsubManager := s.coordinator.GetPubSubManager()
 	data := map[string]interface{}{
 		"message": string(message),
@@ -663,13 +742,13 @@ func (s *Shard) BroadcastRoomMessage(roomID string, message []byte) {
 func (s *Shard) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		s.cancel()
-		go s.shutdown(context.Background())
-		// Coordination is best effort and must not delay socket cleanup or the caller's deadline.
+		shutdownCtx, cancel := context.WithTimeout(ctx, s.config.DrainTimeout)
+		go func() { defer cancel(); s.shutdown(shutdownCtx) }()
 		go func() { _ = s.coordinator.GetPubSubManager().NotifyShardDestroy(s.name) }()
 	})
 	select {
 	case <-s.done:
-		return nil
+		return s.shutdownErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}

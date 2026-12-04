@@ -8,12 +8,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"github.com/thanhbvha/go-common/logger"
-	panicrecovery "github.com/thanhbvha/go-common/recovery"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/websocket/core"
-	"github.com/thanhbvha/go-common/websocket/internal/wsrecovery"
-	"github.com/thanhbvha/go-common/websocket/limiter"
+	"github.com/thanhbvha/go-common/v2/internal/httpkit"
+	"github.com/thanhbvha/go-common/v2/logger"
+	panicrecovery "github.com/thanhbvha/go-common/v2/recovery"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/websocket/adapter/internal/wshttp"
+	"github.com/thanhbvha/go-common/v2/websocket/core"
+	"github.com/thanhbvha/go-common/v2/websocket/internal/wsrecovery"
+	"github.com/thanhbvha/go-common/v2/websocket/limiter"
 )
 
 // Config holds the configuration options for the Gin WebSocket adapter.
@@ -27,12 +29,18 @@ type Config struct {
 	AuthenticateIdentity func(c *gin.Context) (core.Identity, error)
 	// Upgrader defines the websocket Upgrade configuration. If nil, standard Upgrader is used.
 	Upgrader *websocket.Upgrader
-	// RateLimiter specifies a custom RateLimiter. Falls back to global instance if nil.
-	RateLimiter *limiter.RateLimiter
+	// AdminToken guards HandleStats and HandleShardManagement with
+	// "Authorization: Bearer <token>". Empty means those endpoints always answer
+	// 401, so they are closed until the application opts in.
+	AdminToken string
+	// IPRateLimiter limits upgrade attempts per direct peer IP before the
+	// request is authenticated. The default allows wshttp.DefaultIPRate/Burst.
+	IPRateLimiter *limiter.KeyedRateLimiter
 	// ConnectionLimiter specifies a custom ConnectionLimiter. Falls back to global instance if nil.
 	ConnectionLimiter *limiter.ConnectionLimiter
 	// ConnectionKey resolves the key used for concurrent connection limits and
-	// connection metadata. It may return a trusted client IP or account key.
+	// connection metadata. The default is the direct network peer IP and never
+	// trusts forwarding headers; behind a trusted proxy, return a verified client IP.
 	ConnectionKey func(c *gin.Context, userID string) string
 }
 
@@ -40,6 +48,7 @@ type Config struct {
 type Handler struct {
 	config  Config
 	manager *core.Manager
+	gate    wshttp.Gate
 }
 
 // NewHandler instantiates a new Gin adapter Handler. It accepts optional variadic Config options,
@@ -61,26 +70,24 @@ func NewHandler(customConfig ...Config) *Handler {
 			WriteBufferSize: 1024,
 		}
 	}
-	if config.RateLimiter == nil {
-		config.RateLimiter = limiter.GetGlobalRateLimiter()
-	}
 	if config.ConnectionLimiter == nil {
-		config.ConnectionLimiter = limiter.GetGlobalConnectionLimiter()
+		config.ConnectionLimiter = limiter.NewConnectionLimiter(100)
 	}
 	if config.ConnectionKey == nil {
-		config.ConnectionKey = func(c *gin.Context, _ string) string { return c.ClientIP() }
+		config.ConnectionKey = func(c *gin.Context, _ string) string { return httpkit.ClientIP(c.Request) }
 	}
 
 	if config.Manager == nil {
-		config.Manager = core.GetGlobalManager()
+		config.Manager = core.NewManager()
 	}
-	return &Handler{config: config, manager: config.Manager}
+	return &Handler{config: config, manager: config.Manager, gate: wshttp.NewGate(config.Manager, config.IPRateLimiter)}
 }
 
 // HandleUpgrade handles the Gin WebSocket connection upgrade process and registers session inside the core manager.
 func (h *Handler) HandleUpgrade(c *gin.Context) {
-	if !h.manager.IsAcceptingConnections() {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "service draining"})
+	if denial := h.gate.Admit(httpkit.ClientIP(c.Request)); denial != nil {
+		c.Header("Retry-After", denial.RetryAfterHeader())
+		c.JSON(denial.Status, gin.H{"error": denial.Message})
 		return
 	}
 	if !websocket.IsWebSocketUpgrade(c.Request) {
@@ -102,15 +109,14 @@ func (h *Handler) HandleUpgrade(c *gin.Context) {
 	}
 	userID := identity.UserID
 
-	clientIP := h.config.ConnectionKey(c, userID)
-	requestID := getRequestID(c)
-
-	// Apply Rate Limiters
-	if !h.config.RateLimiter.Allow() {
-		logger.WarnAsync("Connection upgrade rejected due to rate limiting", "clientIP", clientIP, "userID", userID)
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded"})
+	if denial := h.gate.AdmitIdentity(identity); denial != nil {
+		c.Header("Retry-After", denial.RetryAfterHeader())
+		c.JSON(denial.Status, gin.H{"error": denial.Message})
 		return
 	}
+
+	clientIP := h.config.ConnectionKey(c, userID)
+	requestID := getRequestID(c)
 
 	if !h.config.ConnectionLimiter.CanConnect(clientIP) {
 		logger.WarnAsync("Connection upgrade rejected due to key connection limit", "clientIP", clientIP, "userID", userID)
@@ -157,11 +163,14 @@ func getRequestID(c *gin.Context) string {
 			return requestID
 		}
 	}
-	return c.Writer.Header().Get("X-Request-ID")
+	return c.Writer.Header().Get(httpkit.RequestIDHeader)
 }
 
 // HandleStats returns JSON-formatted metrics of the Manager, PubSub, and limiters.
 func (h *Handler) HandleStats(c *gin.Context) {
+	if !h.adminAllowed(c) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"manager":     h.manager.GetStats(),
 		"rateLimiter": h.config.ConnectionLimiter.GetStats(),
@@ -172,6 +181,9 @@ func (h *Handler) HandleStats(c *gin.Context) {
 
 // HandleShardManagement retrieves statistics or checks status of a specific Shard.
 func (h *Handler) HandleShardManagement(c *gin.Context) {
+	if !h.adminAllowed(c) {
+		return
+	}
 	shardID := c.Query("shard")
 	if shardID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "shard ID required"})
@@ -190,12 +202,26 @@ func (h *Handler) HandleShardManagement(c *gin.Context) {
 	c.JSON(http.StatusNotFound, gin.H{"error": "shard not found"})
 }
 
-// HandleHealthCheck reports overall health status of the connection Manager and cluster node configuration.
-func (h *Handler) HandleHealthCheck(c *gin.Context) {
-	readiness := h.manager.Readiness()
-	status := http.StatusOK
-	if !readiness.Ready {
-		status = http.StatusServiceUnavailable
+func (h *Handler) adminAllowed(c *gin.Context) bool {
+	if wshttp.AdminAllowed(c.GetHeader("Authorization"), h.config.AdminToken) {
+		return true
 	}
-	c.JSON(status, gin.H{"status": map[bool]string{true: "ready", false: "not_ready"}[readiness.Ready], "checks": readiness})
+	c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	return false
+}
+
+// HandleLive is the liveness probe: 200 whenever the process can answer. It
+// never consults the manager or a broker, so a broker outage or a draining node
+// does not get a healthy process restarted. Mount it at /livez.
+func (h *Handler) HandleLive(c *gin.Context) {
+	status, body := wshttp.LiveStatus()
+	c.JSON(status, body)
+}
+
+// HandleReady is the readiness probe: 200 only while this node should receive
+// new connections, otherwise 503. Mount it at /readyz. It reveals internal state
+// (broker and executor status), so serve it on an internal listener.
+func (h *Handler) HandleReady(c *gin.Context) {
+	status, body := wshttp.ReadyStatus(h.manager.Readiness())
+	c.JSON(status, body)
 }

@@ -26,6 +26,11 @@ const (
 )
 
 // Common error variables that can be reused across services.
+//
+// They are shared sentinels: match them with errors.Is (which compares Code) and
+// never modify their fields. Their stack trace was captured at package init, so
+// it does not point at the call site. To get a useful stack, return
+// xerrors.Wrap(err, ...) or xerrors.New(...) instead of the sentinel itself.
 var (
 	// 4xx Client Errors
 	ErrBadRequest          = New("BAD_REQUEST", "Invalid request parameters", StatusBadRequest)

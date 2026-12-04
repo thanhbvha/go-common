@@ -17,9 +17,9 @@ import (
     "net/http"
     "time"
 
-    "github.com/thanhbvha/go-common/foundation"
-    foundationhttp "github.com/thanhbvha/go-common/foundation/adapter/nethttp"
-    healthhttp "github.com/thanhbvha/go-common/health/handler/nethttp"
+    "github.com/thanhbvha/go-common/v2/foundation"
+    foundationhttp "github.com/thanhbvha/go-common/v2/foundation/adapter/nethttp"
+    healthhttp "github.com/thanhbvha/go-common/v2/health/handler/nethttp"
 )
 
 func run(ctx context.Context) error {
@@ -58,6 +58,9 @@ func main() {
 
 Runnable [examples](../examples/foundation) cover net/http, Fiber, a worker, and
 a service with logging, telemetry, and dependency health.
+The [lifecycle example](../examples/foundation/README.md#dependency-lifecycle-and-timeout-diagnostics)
+also covers explicit dependencies, readiness, graceful shutdown, and seven
+normal/failure scenarios without external services.
 
 ## Lifecycle Contract
 
@@ -72,20 +75,46 @@ once. Registration closes when `Run` begins. Component names must be unique.
 
 | Callback | Execution | Responsibility |
 | --- | --- | --- |
-| `Start(ctx)` | Sequential, registration order | Initialize and return; respect the shared startup deadline |
+| `Start(ctx)` | Sequential, dependency order | Initialize and return; respect the shared startup deadline. The context is canceled when startup finishes, so do not keep it for background work; use the `Run` context |
 | `Run(ctx)` | Concurrent, supervised | Block while serving or working; drain when the application context is canceled |
-| `Stop(ctx)` | Sequential, reverse registration order | Release resources within the shared shutdown deadline |
+| `Stop(ctx)` | Sequential, reverse startup order | Release resources within the shared shutdown deadline |
 
-Each component needs at least one callback. Register dependencies first and
-servers last. Shutdown invokes a component's `Stop`, waits for its runner to
+Each component needs at least one callback. Without `DependsOn`, registration
+order is preserved. Declare dependencies by component name to allow registration
+in any order. Among components eligible to start, registration order breaks ties.
+Shutdown invokes a component's `Stop`, waits for its runner to
 finish, and then moves to the preceding dependency. Startup failure rolls back
 components whose initialization completed successfully. A failing `Start` must
 clean up any partial initialization before returning its error.
+
+```go
+component := foundation.Component{
+    Name: "consumer",
+    DependsOn: []string{"database", "broker"},
+    Start: consumer.Connect,
+    Run: consumer.Consume,
+    Stop: consumer.Close,
+}
+// Register component, database, and broker in any order before Run.
+```
+
+`Register` normalizes and copies dependency names and rejects empty, invalid,
+self, or duplicate references. `Run` validates missing references and cycles
+before calling any component, returning `ErrInvalidDependency` with `StateFailed`
+on an invalid graph. Startup rollback follows reverse successful startup order.
+Dependencies guarantee initialization order; they do not wait for a runner's
+readiness. All `Run` callbacks still execute concurrently after startup.
+Adapters return ordinary components; set `DependsOn` on the returned component
+before registering it.
 
 Foundation owns OS signals and shutdown for the application. It handles
 `SIGINT` and `SIGTERM` by default. Use one lifecycle coordinator and let adapters
 own their listeners. Put blocking work in `Component.Run` or `Worker`; return
 initialization work from `Start` without launching unmanaged server goroutines.
+
+Signal capture ends when shutdown begins. A second `SIGINT`/`SIGTERM` during a
+stalled shutdown therefore gets the operating system's default action and kills
+the process instead of waiting for `ShutdownTimeout`.
 
 ## Components And Helpers
 
@@ -113,6 +142,12 @@ when it returns `nil` (`ErrUnexpectedExit`). During cancellation, `nil` and
 errors consisting only of the application context's cancellation/deadline error
 are normal exits. Other errors, including flush failures, joined cancellation
 and failure errors, and panics, are retained in the terminal result.
+
+The server adapters follow the same rule. Once the application context is
+canceled, a server that stops serving cleanly (including `http.ErrServerClosed`,
+`grpc.ErrServerStopped` and a closed listener) is a normal exit. Any other
+`Serve` error is a real failure and is returned as a `PhaseRun` `ComponentError`
+instead of being replaced by the cancellation error.
 
 ## Server Adapters
 
@@ -182,12 +217,14 @@ limited to 128 bytes, and must not contain Unicode control/format characters.
 
 | Option | Behavior |
 | --- | --- |
-| `WithLogger(logger)` | Supply the structured `Info`/`Error` logging contract; defaults to `slog.Default()` |
+| `WithLogger(logger)` | Supply the structured `Info`/`Error` logging contract; defaults to `slog.Default()`. Besides application messages, `Info` logs `component started` and `component stopped` with `component` and `duration` for each successful callback |
 | `WithHealthChecker(checker)` | Supply the application's dependency health checker |
 | `WithSignals(signals...)` | Replace the default signal set with a non-empty set |
 | `WithoutSignals()` | Disable signal handling for tests or an embedding process |
 
 `New` returns an error for nil options, loggers, health checkers, or signals.
+It also returns `ErrInvalidConfig` when the health checker already holds a
+`foundation.lifecycle` check, so one checker cannot be shared by two apps.
 When embedding Foundation, pass the owning process's context to `Run` and use
 `WithoutSignals()`.
 
@@ -199,12 +236,23 @@ It reports ready only in `StateRunning`; dependency checks may still report down
 Readiness is down during initialization, draining, and terminal states.
 
 ```go
-app.Health().AddReadinessCheck("postgres", health.GORMChecker(db))
-app.Health().AddReadinessCheck("redis", health.RedisChecker(redisClient))
+import (
+    redischecker "github.com/thanhbvha/go-common/v2/health/checker/redis"
+    sqlchecker "github.com/thanhbvha/go-common/v2/health/checker/sql"
+)
+
+app.Health().AddReadinessCheck("postgres", sqlchecker.New(sqlPool))
+app.Health().AddReadinessCheck("redis", redischecker.New(redisClient))
 ```
 
-Reserve `foundation.lifecycle` for the app. Health error details are disabled by
-default; expose details only on protected diagnostic endpoints.
+`sqlPool` implements `PingContext(context.Context) error` (for GORM, obtain the
+underlying `*sql.DB` first). Integration checkers remain outside the Foundation
+and health cores so applications import only the adapters they use.
+
+Reserve `foundation.lifecycle` for the app and give each app its own checker; a
+second `New` with the same checker fails with `ErrInvalidConfig`. Health error
+details are disabled by default; expose details only on protected diagnostic
+endpoints.
 
 ## Errors And Programmatic Shutdown
 
@@ -212,7 +260,30 @@ default; expose details only on protected diagnostic endpoints.
 component failure. Errors from completed runners and shutdown callbacks are
 joined with the initiating failure. `ComponentError` identifies the component
 and phase (`PhaseStart`, `PhaseRun`, or `PhaseStop`). `PanicError` preserves the
-recovered value and stack. Use `errors.Is` and `errors.As` to inspect failures.
+recovered value and stack for `errors.As`; its `Error()` text is a bounded message.
+Use `errors.Is` and `errors.As` to inspect failures.
+
+Deadline failures also wrap `*TimeoutError`. It records `Component`, `Phase`,
+`Operation` (start callback, stop callback, runner wait, or a phase boundary),
+`Elapsed` for the entire phase, its configured `Budget`, and `Pending` component
+names in execution order, including the current component. During shutdown these
+are components not confirmed fully stopped; earlier dependencies remain open
+once the shared deadline expires. `errors.Is(err, context.DeadlineExceeded)`
+continues to work. A callback's own deadline error retains that error as well;
+`Budget` is the phase budget, not a per-callback deadline.
+
+```go
+var timeout *foundation.TimeoutError
+if errors.As(err, &timeout) {
+    log.Printf("phase=%s component=%s operation=%s elapsed=%s budget=%s pending=%q",
+        timeout.Phase, timeout.Component, timeout.Operation,
+        timeout.Elapsed, timeout.Budget, timeout.Pending)
+}
+```
+
+Cancellation of the owning `Run` context still requests normal shutdown.
+The waiting deadline passed to `Shutdown` only bounds that caller's wait and
+returns its context error; it does not provide lifecycle timeout diagnostics.
 
 `app.Shutdown(ctx)` requests shutdown and waits for the terminal result. It is
 safe for concurrent callers; each caller has its own waiting deadline. A caller's
@@ -226,6 +297,11 @@ After termination, callers receive the same retained result as `Run`: nil for
 - Callback deadlines bound Foundation's waiting time. Go cannot forcibly stop a
   goroutine that ignores cancellation. If startup times out but later succeeds,
   Foundation attempts cleanup with a fresh shutdown context.
+- When a server's `Stop` deadline passes, the adapters cut off connections still
+  being served: net/http calls `Server.Close`, Fiber closes the connections it
+  accepted, and gRPC calls `Stop`. A handler that ignores cancellation keeps
+  running and releases its goroutine only when it returns. net/http's `Close`
+  does not cover hijacked connections such as WebSockets.
 - If a dependent component cannot stop within the total shutdown deadline,
   earlier dependencies remain open. The returned error lets the process owner
   decide how to terminate. Errors from runners still executing after this
@@ -233,11 +309,12 @@ After termination, callers receive the same retained result as `Run`: nil for
 - Register WebSocket managers separately: `http.Server.Shutdown` does not drain
   hijacked connections.
 - Component errors are logged as returned. Redact credentials, tokens, connection
-  strings, and sensitive payloads before returning an error.
+  strings, and sensitive payloads before returning an error. Panic values are
+  logged with a bounded message; never panic with private data.
 
 ### gRPC wrapper shutdown
 
-For `github.com/thanhbvha/go-common/grpc.Server`, use the adapter's
+For `github.com/thanhbvha/go-common/v2/grpc.Server`, use the adapter's
 `ComponentWithShutdown(name, address, srv.Server, srv.Shutdown)`. It binds the
 listener in Start, serves in Run and invokes the supplied callback in Stop. This
 preserves wrapper health transitions, configured drain deadlines and forced-stop

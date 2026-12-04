@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	gonats "github.com/nats-io/nats.go"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 const (
@@ -22,6 +22,7 @@ type dlqRecord struct {
 	Message        transport.Message `json:"message"`
 	Reason         string            `json:"reason"`
 	LastError      string            `json:"error"`
+	Detail         string            `json:"detail,omitempty"`
 	Attempts       int               `json:"attempts"`
 	FailedAt       int64             `json:"failed_at"`
 	Source         string            `json:"source"`
@@ -42,6 +43,7 @@ func (d *natsDelivery) deadLetterRecord(msg transport.Message, decision transpor
 		Attempts: decision.Attempts, FailedAt: failedAt.UnixMilli(),
 	}
 	record.Reason, record.LastError = transport.NormalizeDecisionMetadata(decision)
+	record.Detail = transport.SanitizeDLQDetail(decision.Detail)
 	if metadata, err := d.nmsg.Metadata(); err == nil {
 		record.Source = metadata.Stream
 		record.SourceGroup = d.sourceGroup
@@ -234,7 +236,7 @@ func decodeDLQRecord(raw *gonats.RawStreamMsg) (transport.DeadLetter, error) {
 	}
 	return transport.DeadLetter{
 		ID: strconv.FormatUint(raw.Sequence, 10), Message: record.Message,
-		Reason: record.Reason, LastError: record.LastError, Attempts: record.Attempts,
+		Reason: record.Reason, LastError: record.LastError, Detail: transport.SanitizeDLQDetail(record.Detail), Attempts: record.Attempts,
 		FailedAt: time.UnixMilli(record.FailedAt), Source: record.Source,
 		SourceGroup: record.SourceGroup, SourcePosition: record.SourcePosition,
 	}, nil

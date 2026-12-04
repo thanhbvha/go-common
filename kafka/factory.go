@@ -48,7 +48,7 @@ func NewNativeClientFactory(cfg Config) (*NativeClientFactory, error) {
 }
 
 // NewNativeClientFactoryFromClient snapshots an existing franz-go client's
-// effective options. This keeps the deprecated raw-client adapter secure: TLS,
+// effective options. This keeps a raw-client adapter secure: TLS,
 // SASL, client ID, timeouts, hooks, and broker discovery settings are copied
 // instead of reconstructing a consumer from broker addresses alone.
 func NewNativeClientFactoryFromClient(client *kgo.Client, overrides ...kgo.Opt) (*NativeClientFactory, error) {
@@ -78,7 +78,7 @@ func (f *NativeClientFactory) NewProducer(opts ...kgo.Opt) (*kgo.Client, error) 
 }
 
 // NewConsumer creates a consumer inheriting connection, security, session,
-// heartbeat, offset-reset, fetch, and commit configuration. Role-specific
+// heartbeat, offset-reset, fetch configuration with automatic commits disabled. Role-specific
 // options are appended last so callers can supply the topology group/topics
 // and a narrower fetch bound.
 func (f *NativeClientFactory) NewConsumer(opts ...kgo.Opt) (*kgo.Client, error) {
@@ -202,11 +202,7 @@ func nativeProducerOptions(cfg Config) ([]kgo.Opt, error) {
 }
 
 func nativeConsumerOptions(cfg Config) []kgo.Opt {
-	opts := nativeConsumerBaseOptions(cfg)
-	if cfg.ConsumerCommitInterval > 0 {
-		return append(opts, kgo.AutoCommitInterval(cfg.ConsumerCommitInterval), kgo.AutoCommitMarks())
-	}
-	return append(opts, kgo.DisableAutoCommit())
+	return nativeManualConsumerOptions(cfg)
 }
 
 func nativeManualConsumerOptions(cfg Config) []kgo.Opt {

@@ -8,7 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type drainTransport struct {
@@ -89,7 +89,7 @@ func drainBus(t *testing.T, n int, handler Handler) (Bus, *drainTransport, []*wo
 	return b, backend, deliveries
 }
 
-// DS-71/72: stop intake first, preserve handler contexts, drain accepted
+// Stop intake first, preserve handler contexts, drain accepted
 // prefetch, and settle every delivery before transport/session cleanup.
 func TestDrainPreservesHandlersAndSettlesPrefetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -134,7 +134,7 @@ func TestDrainPreservesHandlersAndSettlesPrefetch(t *testing.T) {
 	})
 }
 
-// DS-73: force-cancel only at the deadline, leave active and buffered sources
+// Force-cancel only at the deadline, leave active and buffered sources
 // unsettled, and never ACK a late success from an uncooperative handler.
 func TestDrainDeadlineLeavesSourcesUnsettled(t *testing.T) {
 	for _, lateSuccess := range []bool{false, true} {
@@ -218,7 +218,7 @@ func TestDrainWaiterCancellationDoesNotCancelWorkers(t *testing.T) {
 	})
 }
 
-// DS-41/42/72/73: graceful shutdown waits for broker confirmation, while a
+// Graceful shutdown waits for broker confirmation, while a
 // forced deadline cancels settlement and never records it as confirmed.
 func TestDrainWaitsForSettlementOrCancelsAtDeadline(t *testing.T) {
 	for _, force := range []bool{false, true} {

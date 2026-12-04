@@ -2,6 +2,9 @@ package httpkit
 
 import "github.com/google/uuid"
 
+// RequestIDHeader is the HTTP header that carries the request ID.
+const RequestIDHeader = "X-Request-ID"
+
 const maxRequestIDLength = 128
 
 // RequestID returns an accepted caller-provided request ID or generates a new

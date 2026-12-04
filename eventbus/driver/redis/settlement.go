@@ -6,7 +6,7 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 var transferScript = goredis.NewScript(`
@@ -49,10 +49,17 @@ if mode == "retry" then
     local added = redis.call("ZADD", target, score, ARGV[4])
     if added == 1 then redis.call("HINCRBY", metadata, "delayed_entries", 1) end
 else
-    redis.call("XADD", target, "*", "payload", ARGV[4],
+    local fields = {"payload", ARGV[4],
         "reason", ARGV[6], "error", ARGV[7], "attempts", ARGV[8],
         "failed_at", ARGV[9], "source_stream", source,
-        "source_group", ARGV[1], "source_id", ARGV[2])
+        "source_group", ARGV[1], "source_id", ARGV[2]}
+    -- An empty detail adds no field, so a record without one is byte-for-byte
+    -- the record an older writer produces.
+    if ARGV[14] ~= "" then
+        table.insert(fields, "detail")
+        table.insert(fields, ARGV[14])
+    end
+    redis.call("XADD", target, "*", unpack(fields))
 end
 redis.call("XACK", source, ARGV[1], ARGV[2])
 if ARGV[12] == "1" then
@@ -107,13 +114,17 @@ func (d *redisDelivery) transfer(ctx context.Context, decision transport.Decisio
 		failedAt = time.Now()
 	}
 	reason, errorCode := transport.NormalizeDecisionMetadata(decision)
-	if decision.Kind == transport.DecisionDeadLetter && len(msg.Payload)+len(reason)+len(errorCode) > transport.MaxEncodedDLQRecordBytes {
+	detail := ""
+	if decision.Kind == transport.DecisionDeadLetter {
+		detail = transport.SanitizeDLQDetail(decision.Detail)
+	}
+	if decision.Kind == transport.DecisionDeadLetter && len(msg.Payload)+len(reason)+len(errorCode)+len(detail) > transport.MaxEncodedDLQRecordBytes {
 		return fmt.Errorf("redis: encoded DLQ record exceeds %d bytes", transport.MaxEncodedDLQRecordBytes)
 	}
 	result, err := transferScript.Run(ctx, d.transport.rc, []string{d.stream, target, d.transport.metadataKey(d.topo), d.transport.groupManifestKey(d.topo)},
 		d.group, d.xmsgID, decision.Kind.String(), msg.Payload,
 		decision.RetryAt.UnixMilli(), reason, errorCode,
-		decision.Attempts, failedAt.UnixMilli(), d.consumer, capacity, boolInt(private), boolInt(d.topo.Kind == transport.EventTopology)).Int64()
+		decision.Attempts, failedAt.UnixMilli(), d.consumer, capacity, boolInt(private), boolInt(d.topo.Kind == transport.EventTopology), detail).Int64()
 	if err != nil {
 		d.transport.invalidateCapacityOnScriptError(d.topo, err)
 		return fmt.Errorf("redis: atomic %s settlement: %w", decision.Kind, err)

@@ -1,6 +1,7 @@
 package httpkit
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 )
@@ -24,5 +25,19 @@ func TestClientIP(t *testing.T) {
 				t.Fatalf("ClientIP() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRateLimitKey(t *testing.T) {
+	for remote, want := range map[string]string{
+		"192.0.2.10:80":                  "192.0.2.10",
+		"[::ffff:192.0.2.10]:80":         "192.0.2.10",
+		"[2001:db8:1:2:aaaa::1]:80":      "2001:db8:1:2::/64",
+		"[2001:db8:1:2:bbbb::9%eth0]:80": "2001:db8:1:2::/64",
+		"@":                              "@",
+	} {
+		if got := RateLimitKey(&http.Request{RemoteAddr: remote}); got != want {
+			t.Errorf("%q: got %q want %q", remote, got, want)
+		}
 	}
 }

@@ -8,7 +8,7 @@ import (
 )
 
 func TestBoundEncryptedManagerRequiresAAD(t *testing.T) {
-	manager, err := NewEncryptedManagerWithOptions(EncryptedManagerOptions{
+	manager, err := NewEncryptedManagerWithOptions(EncryptedManagerOptions{AllowUnboundTokens: true,
 		SecretKey: "jwt-secret-key-that-is-at-least-32-bytes",
 		AESKey:    "01234567890123456789012345678901",
 		AADPolicy: RequireAAD,

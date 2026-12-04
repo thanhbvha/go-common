@@ -6,19 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/thanhbvha/go-common/health"
+	"github.com/thanhbvha/go-common/v2/health"
 )
-
-func statusCode(result health.HealthResponse) int {
-	if result.Status == health.StatusOK {
-		return http.StatusOK
-	}
-	return http.StatusServiceUnavailable
-}
 
 func writeJSON(w http.ResponseWriter, result health.HealthResponse) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(statusCode(result))
+	w.WriteHeader(result.HTTPStatus())
 	_ = json.NewEncoder(w).Encode(result)
 }
 

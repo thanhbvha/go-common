@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func TestEventPublishBeforeConsumeReachesProvisionedGroups(t *testing.T) {
@@ -484,9 +484,9 @@ func TestTopologyScopedDedupeIsolation(t *testing.T) {
 	first := transport.Topology{Namespace: "one", JobType: "same"}
 	second := transport.Topology{Namespace: "two", JobType: "same"}
 	for _, topo := range []transport.Topology{first, second} {
-		acquired, err := backend.ReserveTopology(context.Background(), topo, "key", time.Minute)
-		if err != nil || !acquired {
-			t.Fatalf("reserve %s=%t err=%v", topo.Name(), acquired, err)
+		reservation, err := backend.BeginPublicationWithResult(context.Background(), topo, "key", "owner", time.Minute)
+		if err != nil || reservation.State != transport.DedupeReservationAcquired {
+			t.Fatalf("reserve %s=%d err=%v", topo.Name(), reservation.State, err)
 		}
 	}
 }

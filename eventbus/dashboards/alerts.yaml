@@ -1,0 +1,129 @@
+# Prometheus alerting rules for go-common EventBus.
+#
+# Metric names assume the default OpenTelemetry -> Prometheus translation
+# (dots become underscores, counters gain _total, unit "s" becomes _seconds).
+# Confirm them against your collector before loading this file.
+#
+# Series come from eventbus/obs/otel. Two groups need the application to do
+# something, otherwise the rules stay silent (they cannot tell "healthy" from
+# "never reported"):
+#   * eventbus_consumer_*  need Metrics.RegisterBus(bus).
+#   * eventbus_topology_*  (lag, DLQ depth, oldest age) are only recorded when
+#     the application calls bus.TopologyStats / bus.SubscriberStats, so poll them
+#     on a timer (for example every 15s) if you rely on those alerts. The
+#     outcome-based DLQ alert below does not need polling.
+groups:
+  - name: eventbus.consumers
+    rules:
+      - alert: EventBusConsumerNotRunning
+        # A deliberate Pause is excluded. Task consumers have no group label.
+        expr: |
+          eventbus_consumer_state{eventbus_state="running"} == 0
+          unless on (eventbus_kind, eventbus_topology, eventbus_group)
+          eventbus_consumer_state{eventbus_state="paused"} == 1
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "EventBus consumer {{ $labels.eventbus_kind }} {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }} is not running"
+          description: "Not in the running state for 2 minutes (starting, reconnecting or stopped). Check broker connectivity and the consumer logs."
+
+      - alert: EventBusConsumerStopped
+        # stopped_panic_storm needs a manual RestartConsumer/ResetDegraded;
+        # stopped means the bus shut down or a supervisor panicked.
+        expr: eventbus_consumer_state{eventbus_state=~"stopped_panic_storm|stopped"} == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "EventBus consumer {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }} stopped ({{ $labels.eventbus_state }})"
+          description: "The consumer will not resume by itself. Fix the cause, then RestartConsumer / ResetDegraded, or restart the process."
+
+      - alert: EventBusAbandonedHandlers
+        # A handler ignored cancellation past HandlerAbandonGrace; its goroutine
+        # is leaked until it returns. Config.MaxAbandonedHandlers bounds this.
+        expr: eventbus_consumer_abandoned_handlers > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus handlers abandoned on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }}"
+          description: "{{ $value }} handler goroutine(s) did not stop after cancellation. The handler must honour its context."
+
+      - alert: EventBusReconnectStorm
+        expr: sum by (eventbus_kind, eventbus_topology, eventbus_group) (rate(eventbus_reconnect_total[10m])) > 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus consumer {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }} keeps reconnecting"
+          description: "More than one reconnect per 10 seconds for 10 minutes: the broker or network is unstable."
+
+  - name: eventbus.delivery
+    rules:
+      - alert: EventBusDeadLetters
+        # Counts deliveries that were dead-lettered, so it works without
+        # polling stats.
+        expr: |
+          sum by (eventbus_kind, eventbus_topology, eventbus_group) (
+            increase(eventbus_delivery_outcome_total{eventbus_outcome=~"permanent|exhausted|poison|decode_error|oversize"}[10m])
+          ) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus dead-lettered messages on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }}"
+          description: "{{ $value }} message(s) went to the DLQ in 10 minutes. Inspect with ListDeadLetters before requeueing."
+
+      - alert: EventBusDLQGrowing
+        # Needs the application to poll TopologyStats/SubscriberStats.
+        expr: delta(eventbus_topology_messages{eventbus_state="dlq"}[30m]) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus DLQ depth keeps growing on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }}"
+          description: 'DLQ depth rose over the last 30 minutes and is now {{ $value | printf "%.0f" }} higher. Needs stats polling.'
+
+      - alert: EventBusLeaseLost
+        # The delivery was left for redelivery; sustained loss means handlers
+        # outlive the broker lease (see the timing rules in Production Profile).
+        expr: sum by (eventbus_kind, eventbus_topology, eventbus_group) (rate(eventbus_delivery_outcome_total{eventbus_outcome="lease_lost"}[10m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus lost message leases on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }}"
+          description: "Handlers run longer than the broker lease or heartbeats fail, so messages are redelivered while still processing."
+
+      - alert: EventBusHandlerFailures
+        expr: sum by (eventbus_kind, eventbus_topology, eventbus_group, eventbus_outcome) (rate(eventbus_handler_failure_total[10m])) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus handler {{ $labels.eventbus_outcome }} on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }}"
+          description: "Handlers keep timing out or panicking for 10 minutes."
+
+      - alert: EventBusSettlementErrors
+        # Ratio, so a busy topology with a few errors does not page.
+        expr: |
+          sum by (eventbus_kind, eventbus_topology, eventbus_group) (rate(eventbus_settlement_duration_seconds_count{eventbus_outcome="error"}[5m]))
+          /
+          sum by (eventbus_kind, eventbus_topology, eventbus_group) (rate(eventbus_settlement_duration_seconds_count[5m]))
+          > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "EventBus settlement errors on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }}"
+          description: "More than 5% of ack/retry/DLQ settlements fail, so messages are redelivered and may be processed twice."
+
+  - name: eventbus.backlog
+    # All rules here need the application to poll TopologyStats/SubscriberStats.
+    rules:
+      - alert: EventBusOldestMessageTooOld
+        expr: max by (eventbus_kind, eventbus_topology, eventbus_group) (eventbus_topology_oldest_age_seconds) > 300
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus oldest message on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }} is {{ $value | humanizeDuration }} old"
+          description: "Consumers are not keeping up, or a consumer is down. The age is only reported by drivers that can measure it."
+
+      - alert: EventBusLagHigh
+        expr: max by (eventbus_kind, eventbus_topology, eventbus_group) (eventbus_topology_messages{eventbus_state="lag"}) > 10000
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "EventBus lag on {{ $labels.eventbus_topology }} {{ $labels.eventbus_group }} is {{ $value }}"
+          description: "Pending + in-flight messages exceed 10000 for 10 minutes. Tune the threshold to your throughput."

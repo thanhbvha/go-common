@@ -5,11 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"sync"
 
 	fiberframework "github.com/gofiber/fiber/v2"
-	"github.com/thanhbvha/go-common/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation/internal/listen"
 )
 
 type settings struct{ allowUnsafeTimeouts bool }
@@ -31,20 +30,8 @@ func Component(name, address string, app *fiberframework.App, options ...Option)
 			option(&config)
 		}
 	}
-	var listener net.Listener
-	var closeOnce sync.Once
-	var closeErr error
-	closeListener := func() error {
-		closeOnce.Do(func() {
-			if listener != nil {
-				closeErr = listener.Close()
-			}
-		})
-		if errors.Is(closeErr, net.ErrClosed) {
-			return nil
-		}
-		return closeErr
-	}
+	var holder listen.Holder
+	var tracker *listen.Tracker
 	return foundation.Component{
 		Name: name,
 		Start: func(ctx context.Context) error {
@@ -57,28 +44,31 @@ func Component(name, address string, app *fiberframework.App, options ...Option)
 			if !config.allowUnsafeTimeouts && app.Config().ReadTimeout <= 0 {
 				return errors.New("foundation/fiber: positive ReadTimeout is required")
 			}
-			bound, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
+			bound, err := listen.Listen(ctx, address)
 			if err != nil {
 				return fmt.Errorf("foundation/fiber: listen on %s: %w", address, err)
 			}
-			listener = bound
+			// Plain TCP only. If TLS is added, see the ordering rule on listen.Tracker.
+			tracker = listen.Track(bound)
+			holder.L = tracker
 			return nil
 		},
 		Run: func(ctx context.Context) error {
-			if listener == nil {
+			if holder.L == nil {
 				return errors.New("foundation/fiber: app was not started")
 			}
-			err := app.Listener(listener)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
+			return listen.Result(ctx, app.Listener(holder.L))
 		},
 		Stop: func(ctx context.Context) error {
 			if app == nil {
 				return nil
 			}
-			return errors.Join(app.ShutdownWithContext(ctx), closeListener())
+			err := app.ShutdownWithContext(ctx)
+			if err != nil && ctx.Err() != nil && tracker != nil {
+				// Fiber has no forced close: drop connections still serving at the deadline.
+				err = errors.Join(err, tracker.CloseConns())
+			}
+			return errors.Join(err, holder.Close())
 		},
 	}
 }

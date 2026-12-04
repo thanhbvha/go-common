@@ -16,10 +16,11 @@ import (
 	"testing"
 	"time"
 
-	common "github.com/thanhbvha/go-common/grpc"
-	"github.com/thanhbvha/go-common/xerrors"
+	common "github.com/thanhbvha/go-common/v2/grpc"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 	native "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
@@ -51,7 +52,7 @@ func start(t *testing.T, cfg common.ServerConfig, clientCfg common.ClientConfig,
 }
 
 func TestTransportAndConfiguration(t *testing.T) {
-	cfg := common.DefaultServerConfig
+	cfg := common.DefaultServerConfig()
 	cfg.EnableTelemetry = false
 	srv, client := start(t, cfg, common.ClientConfig{Insecure: true})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -134,7 +135,7 @@ func TestUnaryAndStreamFailures(t *testing.T) {
 		{"status", func() error { return status.Error(codes.PermissionDenied, "denied") }, codes.PermissionDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := common.ServerConfig{EnableRecovery: true, EnableLogger: true, EnableHealth: true}
+			cfg := common.ServerConfig{EnableLogger: true, EnableHealth: true}
 			_, client := start(t, cfg, common.ClientConfig{Insecure: true},
 				native.ChainUnaryInterceptor(func(context.Context, any, *native.UnaryServerInfo, native.UnaryHandler) (any, error) {
 					return nil, tc.failure()
@@ -159,6 +160,85 @@ func TestUnaryAndStreamFailures(t *testing.T) {
 	}
 }
 
+func TestClientErrorMappingRoundTrip(t *testing.T) {
+	fail := func() error { return xerrors.New("USER_NOT_FOUND", "no such user", 404) }
+	serverOpts := []native.ServerOption{
+		native.ChainUnaryInterceptor(func(context.Context, any, *native.UnaryServerInfo, native.UnaryHandler) (any, error) {
+			return nil, fail()
+		}),
+		native.ChainStreamInterceptor(func(any, native.ServerStream, *native.StreamServerInfo, native.StreamHandler) error {
+			return fail()
+		}),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	_, mapped := start(t, common.ServerConfig{EnableHealth: true}, common.ClientConfig{Insecure: true, MapErrors: true}, serverOpts...)
+	check := func(kind string, err error) {
+		t.Helper()
+		var custom *xerrors.CustomError
+		if !errors.As(err, &custom) {
+			t.Fatalf("%s: not a CustomError: %v", kind, err)
+		}
+		if xerrors.GetCode(err) != "USER_NOT_FOUND" || xerrors.HTTPStatusCode(err) != 404 || custom.Message != "no such user" {
+			t.Fatalf("%s: %+v", kind, custom)
+		}
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("%s: status lost: %v", kind, status.Code(err))
+		}
+	}
+	_, err := mapped.Check(ctx, &healthpb.HealthCheckRequest{})
+	check("unary", err)
+	stream, err := mapped.Watch(ctx, &healthpb.HealthCheckRequest{})
+	if err == nil {
+		_, err = stream.Recv()
+	}
+	check("stream", err)
+
+	// Off by default: callers keep seeing the plain status error.
+	_, plain := start(t, common.ServerConfig{EnableHealth: true}, common.ClientConfig{Insecure: true}, serverOpts...)
+	_, err = plain.Check(ctx, &healthpb.HealthCheckRequest{})
+	var custom *xerrors.CustomError
+	if errors.As(err, &custom) || status.Code(err) != codes.NotFound {
+		t.Fatalf("default client changed error type: %v", err)
+	}
+
+	// A client-side deadline must stay recognizable after mapping.
+	_, slow := start(t, common.ServerConfig{EnableHealth: true}, common.ClientConfig{Insecure: true, MapErrors: true, UnaryTimeout: 30 * time.Millisecond},
+		native.ChainUnaryInterceptor(func(ctx context.Context, _ any, _ *native.UnaryServerInfo, _ native.UnaryHandler) (any, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}))
+	_, err = slow.Check(ctx, &healthpb.HealthCheckRequest{})
+	if status.Code(err) != codes.DeadlineExceeded || xerrors.HTTPStatusCode(err) != 504 {
+		t.Fatalf("deadline: %v", err)
+	}
+}
+
+func TestRecoveryAlwaysOn(t *testing.T) {
+	// Zero config: a handler panic must become Internal, not kill the process.
+	_, client := start(t, common.ServerConfig{EnableHealth: true}, common.ClientConfig{Insecure: true},
+		native.ChainUnaryInterceptor(func(context.Context, any, *native.UnaryServerInfo, native.UnaryHandler) (any, error) {
+			panic("secret panic data")
+		}),
+		native.ChainStreamInterceptor(func(any, native.ServerStream, *native.StreamServerInfo, native.StreamHandler) error {
+			panic("secret panic data")
+		}))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
+	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unary: %v", err)
+	}
+	stream, err := client.Watch(ctx, &healthpb.HealthCheckRequest{})
+	if err == nil {
+		_, err = stream.Recv()
+	}
+	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("stream: %v", err)
+	}
+}
+
 func TestLimitsAndTimeout(t *testing.T) {
 	cfg := common.ServerConfig{EnableHealth: true}
 	_, client := start(t, cfg, common.ClientConfig{Insecure: true}, native.MaxRecvMsgSize(64))
@@ -176,6 +256,68 @@ func TestLimitsAndTimeout(t *testing.T) {
 	if status.Code(err) != codes.DeadlineExceeded {
 		t.Fatalf("deadline: %v", err)
 	}
+}
+
+func TestConfiguredLimits(t *testing.T) {
+	defaults := common.DefaultServerConfig()
+	if defaults.MaxRecvMsgSize <= 0 || defaults.MaxSendMsgSize <= 0 || defaults.MaxConcurrentStreams == 0 ||
+		defaults.MaxHeaderListSize == 0 || defaults.ConnectionTimeout <= 0 || defaults.KeepaliveTime <= 0 || defaults.KeepaliveTimeout <= 0 {
+		t.Fatalf("default limits must all be bounded: %+v", defaults)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	insecureClient := common.ClientConfig{Insecure: true}
+
+	recv := common.ServerConfig{EnableHealth: true, MaxRecvMsgSize: 64}
+	_, client := start(t, recv, insecureClient)
+	if _, err := client.Check(ctx, &healthpb.HealthCheckRequest{Service: strings.Repeat("x", 128)}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("recv limit: %v", err)
+	}
+	// A native option passed to NewServer wins over the config field.
+	_, client = start(t, recv, insecureClient, native.MaxRecvMsgSize(1<<20))
+	if _, err := client.Check(ctx, &healthpb.HealthCheckRequest{Service: strings.Repeat("x", 128)}); status.Code(err) == codes.ResourceExhausted {
+		t.Fatalf("native option did not override config: %v", err)
+	}
+	// The health response is 2 bytes, so a 1-byte send limit must reject it.
+	_, client = start(t, common.ServerConfig{EnableHealth: true, MaxSendMsgSize: 1}, insecureClient)
+	if _, err := client.Check(ctx, &healthpb.HealthCheckRequest{}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("send limit: %v", err)
+	}
+	// Zero config keeps native defaults and still serves.
+	_, client = start(t, common.ServerConfig{EnableHealth: true}, insecureClient)
+	if _, err := client.Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
+		t.Fatalf("zero limits: %v", err)
+	}
+	// Negative values are ignored instead of reaching native options.
+	_, client = start(t, common.ServerConfig{EnableHealth: true, MaxRecvMsgSize: -1, MaxConnectionIdle: -time.Second, KeepaliveTime: -time.Second}, insecureClient)
+	if _, err := client.Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
+		t.Fatalf("negative limits: %v", err)
+	}
+}
+
+func TestMaxConnectionIdleClosesConnection(t *testing.T) {
+	lis := bufconn.Listen(1 << 20)
+	srv := common.NewServer(common.ServerConfig{EnableHealth: true, MaxConnectionIdle: 50 * time.Millisecond})
+	done := make(chan error, 1)
+	go func() { done <- srv.ServeContext(t.Context(), lis) }()
+	conn, err := common.NewClient(common.ClientConfig{Target: "passthrough:///bufnet", Insecure: true}, native.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	// The server sends GOAWAY once the connection is idle; the client falls back to Idle.
+	for conn.GetState() != connectivity.Idle {
+		if !conn.WaitForStateChange(ctx, conn.GetState()) {
+			t.Fatalf("connection stayed %v", conn.GetState())
+		}
+	}
+	srv.Stop()
+	<-done
 }
 
 func TestShutdownDeadline(t *testing.T) {
@@ -390,6 +532,31 @@ func TestListenAndServeBindFailureAndCancellation(t *testing.T) {
 	}
 }
 
+// failListener serves one accept error, then closes like a broken listener.
+type failListener struct{ net.Listener }
+
+func (failListener) Accept() (net.Conn, error) { return nil, errors.New("accept failed") }
+
+func TestServeContextStopsServerOnServeFailure(t *testing.T) {
+	srv := common.NewServer(common.ServerConfig{EnableHealth: true, ShutdownTimeout: time.Second})
+	defer srv.Stop()
+	srv.Health.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	done := make(chan error, 1)
+	go func() { done <- srv.ServeContext(context.Background(), failListener{bufconn.Listen(1024)}) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("serve failure was swallowed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ServeContext did not return")
+	}
+	// Shutdown ran: health went SERVING -> NOT_SERVING instead of a half-alive server.
+	if r, err := srv.Health.Check(t.Context(), &healthpb.HealthCheckRequest{}); err != nil || r.Status != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("health=%v err=%v", r, err)
+	}
+}
+
 func TestShutdownInstancesAreIsolated(t *testing.T) {
 	cfg := common.ServerConfig{EnableHealth: true}
 	first, _ := start(t, cfg, common.ClientConfig{Insecure: true})
@@ -404,5 +571,69 @@ func TestShutdownInstancesAreIsolated(t *testing.T) {
 	}
 	if _, err := otherClient.Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
 		t.Fatalf("one server shut down another instance: %v", err)
+	}
+}
+
+func TestSetReady(t *testing.T) {
+	// Services must be registered before Serve, so this test builds its own server.
+	lis := bufconn.Listen(1 << 20)
+	srv := common.NewServer(common.ServerConfig{EnableHealth: true, EnableReflection: true})
+	srv.RegisterService(&pingDesc, struct{}{})
+	served := make(chan error, 1)
+	go func() { served <- srv.ServeContext(t.Context(), lis) }()
+	conn, err := common.NewClient(common.ClientConfig{Target: "passthrough:///bufnet", Insecure: true},
+		native.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	t.Cleanup(func() { srv.Stop(); <-served })
+	client := healthpb.NewHealthClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	state := func(service string) healthpb.HealthCheckResponse_ServingStatus {
+		t.Helper()
+		r, err := client.Check(ctx, &healthpb.HealthCheckRequest{Service: service})
+		if err != nil {
+			t.Fatalf("%q: %v", service, err)
+		}
+		return r.Status
+	}
+	if state("") != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatal("must start NOT_SERVING")
+	}
+	srv.SetReady(true)
+	for _, service := range []string{"", "test.Pinger"} {
+		if state(service) != healthpb.HealthCheckResponse_SERVING {
+			t.Fatalf("%q not SERVING after SetReady(true)", service)
+		}
+	}
+	// Infrastructure services are not reported, so they answer NotFound.
+	if _, err := client.Check(ctx, &healthpb.HealthCheckRequest{Service: "grpc.reflection.v1.ServerReflection"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("reflection got a readiness entry: %v", err)
+	}
+	srv.SetReady(false)
+	if state("") != healthpb.HealthCheckResponse_NOT_SERVING || state("test.Pinger") != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatal("SetReady(false) did not clear readiness")
+	}
+	// After shutdown starts, readiness can no longer be raised.
+	srv.SetReady(true)
+	shutdownCtx, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	_ = srv.Shutdown(shutdownCtx)
+	srv.SetReady(true)
+	if r, _ := srv.Health.Check(ctx, &healthpb.HealthCheckRequest{}); r.Status != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatal("SetReady(true) re-enabled health after Shutdown")
+	}
+	// A server without health must not panic.
+	common.NewServer(common.ServerConfig{}).SetReady(true)
+}
+
+func TestNewServerRequiresExplicitReadiness(t *testing.T) {
+	srv := common.NewServer(common.ServerConfig{EnableHealth: true})
+	defer srv.Stop()
+	result, err := srv.Health.Check(t.Context(), &healthpb.HealthCheckRequest{})
+	if err != nil || result.Status != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Fatalf("initial health=%v err=%v", result, err)
 	}
 }

@@ -7,9 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/foundation"
-	"github.com/thanhbvha/go-common/foundation/adapter/grpc"
-	common "github.com/thanhbvha/go-common/grpc"
+	"github.com/thanhbvha/go-common/v2/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation/adapter/grpc"
+	"github.com/thanhbvha/go-common/v2/foundation/internal/listen/listentest"
+	common "github.com/thanhbvha/go-common/v2/grpc"
 	grpcframework "google.golang.org/grpc"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -125,4 +126,43 @@ func TestWrapperShutdownCallback(t *testing.T) {
 	case <-stopCtx.Done():
 		t.Fatal("runner did not stop")
 	}
+}
+
+func TestRunReportsServeFailureAfterCancel(t *testing.T) {
+	failure := errors.New("accept failed")
+	release := listentest.FailAccept(t, failure)
+	component := grpc.Component("grpc", availableAddress(t), grpcframework.NewServer())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := component.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- component.Run(ctx) }()
+	cancel()
+	release()
+	select {
+	case err := <-done:
+		if !errors.Is(err, failure) {
+			t.Fatalf("real Serve failure was swallowed after cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	_ = component.Stop(t.Context())
+}
+
+func TestRunTreatsServerStoppedAsShutdown(t *testing.T) {
+	server := grpcframework.NewServer()
+	component := grpc.Component("grpc", availableAddress(t), server)
+	ctx, cancel := context.WithCancel(t.Context())
+	if err := component.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	server.Stop() // Serve now returns grpc.ErrServerStopped
+	cancel()
+	if err := component.Run(ctx); err != context.Canceled {
+		t.Fatalf("expected canceled run, got %v", err)
+	}
+	_ = component.Stop(t.Context())
 }

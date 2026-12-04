@@ -7,11 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"sync"
 
-	"github.com/thanhbvha/go-common/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation"
+	"github.com/thanhbvha/go-common/v2/foundation/internal/listen"
 )
 
 type settings struct{ allowUnsafeTimeouts bool }
@@ -38,20 +37,7 @@ func Component(name string, server *http.Server, options ...Option) foundation.C
 			option(&config)
 		}
 	}
-	var listener net.Listener
-	var closeOnce sync.Once
-	var closeErr error
-	closeListener := func() error {
-		closeOnce.Do(func() {
-			if listener != nil {
-				closeErr = listener.Close()
-			}
-		})
-		if errors.Is(closeErr, net.ErrClosed) {
-			return nil
-		}
-		return closeErr
-	}
+	var holder listen.Holder
 	return foundation.Component{
 		Name: name,
 		Start: func(ctx context.Context) error {
@@ -73,34 +59,37 @@ func Component(name string, server *http.Server, options ...Option) foundation.C
 				len(tlsConfig.Certificates) == 0 && tlsConfig.GetCertificate == nil && tlsConfig.GetConfigForClient == nil {
 				return errors.New("foundation/nethttp: TLSConfig requires certificates, GetCertificate, or GetConfigForClient")
 			}
-			bound, err := (&net.ListenConfig{}).Listen(ctx, "tcp", server.Addr)
+			bound, err := listen.Listen(ctx, server.Addr)
 			if err != nil {
 				return fmt.Errorf("foundation/nethttp: listen on %s: %w", server.Addr, err)
 			}
-			listener = bound
+			holder.L = bound
 			server.Addr = bound.Addr().String()
 			return nil
 		},
 		Run: func(ctx context.Context) error {
-			if listener == nil {
+			if holder.L == nil {
 				return errors.New("foundation/nethttp: server was not started")
 			}
 			var err error
 			if server.TLSConfig != nil {
-				err = server.ServeTLS(listener, "", "")
+				err = server.ServeTLS(holder.L, "", "")
 			} else {
-				err = server.Serve(listener)
+				err = server.Serve(holder.L)
 			}
-			if ctx.Err() != nil && errors.Is(err, http.ErrServerClosed) {
-				return ctx.Err()
-			}
-			return err
+			return listen.Result(ctx, err, http.ErrServerClosed)
 		},
 		Stop: func(ctx context.Context) error {
 			if server == nil {
 				return nil
 			}
-			return errors.Join(server.Shutdown(ctx), closeListener())
+			err := server.Shutdown(ctx)
+			if err != nil && ctx.Err() != nil {
+				// Shutdown only stops waiting at the deadline; drop connections still
+				// serving. Hijacked connections (WebSocket) are not covered by Close.
+				err = errors.Join(err, server.Close())
+			}
+			return errors.Join(err, holder.Close())
 		},
 	}
 }

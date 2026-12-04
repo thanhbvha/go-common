@@ -1,103 +1,96 @@
-# RateLimit Module
+# Rate limiting (v2)
 
-The `ratelimit` module provides an ultra-fast, distributed Rate Limiting solution using Redis and Lua scripting. It is designed to protect your APIs against DDoS, Brute-force attacks, and API abuse, while keeping the limit synchronized across a cluster of microservices.
-
-## Features
-
-1. **Atomic Operations**: Uses Redis Lua scripts to evaluate and increment rate limits in a single, atomic operation to prevent race conditions in highly concurrent environments.
-2. **Standard Algorithm**: Implements the Fixed Window rate limiting algorithm.
-3. **Framework-Agnostic Middlewares**: Located in isolated subpackages to avoid pulling unnecessary framework dependencies:
-   - `github.com/thanhbvha/go-common/ratelimit/middleware/nethttp` (`nethttplimit.Middleware()`)
-   - `github.com/thanhbvha/go-common/ratelimit/middleware/fiber` (`fiberlimit.Middleware()`)
-   - `github.com/thanhbvha/go-common/ratelimit/middleware/gin` (`ginlimit.Middleware()`)
-   - `github.com/thanhbvha/go-common/ratelimit/middleware/echo` (`echolimit.Middleware()`)
-4. **Customizable Keys**: You can rate-limit based on Client IP (default), User ID, API Key, or any custom logic.
-5. **Standard Headers**: Automatically injects standard Rate Limit HTTP Headers (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`) into responses.
-
-## Installation
-
-```bash
-go get github.com/thanhbvha/go-common/ratelimit
-```
-
-## Basic Usage (Fiber)
+Atomic Redis fixed-window request quotas, with adapters for net/http, Fiber,
+Gin and Echo. A window expires `Window` after the first request for its key.
+Traffic across a window boundary can reach twice the configured limit; choose
+an algorithm at the application edge if a strict sliding-window bound is needed.
 
 ```go
-package main
-
-import (
-	"time"
-	"github.com/gofiber/fiber/v2"
-	"github.com/redis/go-redis/v9"
-	
-	"github.com/thanhbvha/go-common/ratelimit"
-	"github.com/thanhbvha/go-common/ratelimit/middleware/fiber"
-)
-
-func main() {
-	// 1. Connect to Redis
-	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-
-	// 2. Initialize the Limiter
-	limiter := ratelimit.NewRedisLimiter(rdb, "api_limit")
-
-	// 3. Setup Limit: Max 10 requests per 1 minute
-	cfg := ratelimit.Config{
-		Limit:  10,
-		Window: 1 * time.Minute,
-	}
-
-	app := fiber.New()
-
-	// 4. Apply Middleware (Uses IP by default)
-	app.Use("/api", fiberlimit.Middleware(limiter, cfg, nil))
-
-	app.Get("/api/data", func(c *fiber.Ctx) error {
-		return c.SendString("Success!")
-	})
-
-	app.Listen(":3000")
+limiter, err := ratelimit.NewRedisLimiter(redisClient, "orders:api")
+if err != nil { return err }
+cfg := ratelimit.MiddlewareConfig{
+    Policy: ratelimit.Config{Limit: 100, Window: 1500*time.Millisecond},
+    FailurePolicy: ratelimit.FailClosed,
+    OnError: func(ctx context.Context, err error) { /* record an outage metric */ },
 }
+limit, err := nethttplimit.Middleware(limiter, cfg, nil)
+if err != nil { return err }
+handler := limit(mux)
 ```
 
-## Standard `net/http`
+`NewRedisLimiter` accepts `redis.UniversalClient` for standalone, Sentinel and
+Cluster. The client remains owned by the application. Namespaces/prefixes must
+be distinct for unrelated quota policies. `Config.Validate` requires a positive
+limit and a positive window expressed in whole milliseconds; there is no
+seconds truncation. The same validation runs when calling `Allow` directly.
+
+HTTP middleware construction requires an explicit failure policy:
+
+- `FailClosed`: backend failure or missing quota result returns HTTP 503.
+- `FailOpen`: bypasses failed checks; use when application availability outweighs
+  quota enforcement. `OnError` still observes the failure.
+
+Quota exhaustion returns 429 and `Retry-After`, with `X-RateLimit-Limit`,
+`X-RateLimit-Remaining` and `X-RateLimit-Reset`. Error observers must be fast and
+concurrency-safe.
+
+An empty key (for example an API-key header the client did not send) is **not** a
+backend failure and never bypasses the limit, even under `FailOpen`. All such
+requests share one `anonymous` bucket, so they are throttled together. Make your
+key function return a real identity whenever one exists.
+
+All four adapters expose `Middleware(limiter, MiddlewareConfig, KeyGenerator)`
+and return `(handler, error)`; check errors during bootstrap. They share one
+decision path, `MiddlewareConfig.Check`, which returns a `Decision` (proceed or
+status/message, plus `SetHeaders`). A custom adapter can call it instead of
+re-implementing failure policy and headers.
+
+The default key is the client IP, normalized the same way in every adapter:
+IPv4-mapped IPv6 becomes IPv4, zones are dropped, and IPv6 is bucketed by `/64`
+(one customer network) so rotating addresses inside it cannot evade a limit. The
+trade-off: clients that genuinely share a `/64` (some mobile networks) share a
+quota; pass your own `KeyGenerator` if that matters. Changing to this key
+changes existing counters, so quotas restart after deploying it. The net/http
+resolver uses the direct peer address and ignores forwarding headers. Configure
+trusted proxies before using the framework IP resolvers, or provide a key
+function based on authenticated user/API key. Place identity quotas after auth.
+
+**Echo (`labstack/echo/v4` v4.16.3 and later):** without `Echo#IPExtractor`,
+`c.RealIP()` returns only the direct peer address and ignores `X-Forwarded-For`
+and `X-Real-IP`, which is what `DefaultKeyGenerator` uses. Behind a reverse proxy
+or load balancer every client then shares the proxy's address and one quota
+bucket. Set an extractor that trusts only your own proxies, for example
+`e.IPExtractor = echo.ExtractIPFromXFFHeader(echo.TrustIPRange(ipNet))`
+(`ipNet` is a `*net.IPNet` from `net.ParseCIDR`), or pass a
+key function based on an authenticated identity. Without a proxy, use
+`echo.ExtractIPDirect()`. Never trust forwarding headers from arbitrary clients.
+## Redis behavior
+
+The Lua script runs through `redis.NewScript` (EVALSHA, uploading the source only
+when Redis has no copy), so a `SCRIPT FLUSH` or failover is handled. If a quota
+key somehow lost its expiry (for example a manual `SET`), the script
+starts a fresh window for it instead of blocking that key forever.
+
+## Rejecting floods without Redis
+
+`NewRedisLimiter` takes options. `WithDenyCache(maxEntries)` is off by default:
 
 ```go
-import nethttplimit "github.com/thanhbvha/go-common/ratelimit/middleware/nethttp"
-
-mux := http.NewServeMux()
-mux.HandleFunc("/api/data", func(w http.ResponseWriter, r *http.Request) {
-    _, _ = w.Write([]byte("Success!"))
-})
-
-// A nil KeyGenerator uses the direct peer IP from Request.RemoteAddr.
-handler := nethttplimit.Middleware(limiter, cfg, nil)(mux)
-srv := &http.Server{Addr: ":3000", Handler: handler}
+limiter, err := ratelimit.NewRedisLimiter(client, "orders:api", ratelimit.WithDenyCache(10_000))
 ```
 
-The default key generator deliberately ignores forwarding headers. Applications
-behind a trusted reverse proxy should provide a custom `KeyGenerator` based on
-their validated proxy configuration or authenticated user information.
+In a fixed window an exhausted key stays denied until its window ends, so this
+process remembers that and answers repeat requests from memory, with no Redis
+round trip. The cache is bounded (when full, new keys are simply not cached and
+are checked in Redis), and an entry applies only to the same limit and window.
+Trade-off: the cache is per process. If you delete or reset a quota key in Redis
+by hand, a process that cached the denial keeps rejecting until that window ends.
 
-Fiber, Gin, and Echo use their framework client-IP resolver by default. Configure
-each framework's trusted-proxy policy before using that value as a security key,
-or provide a custom `KeyGenerator`. For authenticated APIs, place a user/API-key
-limiter after authentication.
-
-## Advanced Usage: Custom Rate Limit Keys
-
-By default, the middleware limits requests by IP address. In many systems, you want to limit by Authenticated User ID or API Key instead. You can do this by passing a custom Key Generator function.
-
-```go
-// Rate limit by User ID (assuming auth middleware sets it in context)
-keyGen := func(c *fiber.Ctx) string {
-	userID := c.Locals("user_id")
-	if userID != nil {
-		return userID.(string)
-	}
-	// Fallback to IP if not logged in
-	return c.IP()
-}
-
-app.Use("/api", fiberlimit.Middleware(limiter, cfg, keyGen))
+```sh
+go test -race ./ratelimit/...
+# Optional, needs a disposable Redis (never shared data): concurrency, SCRIPT FLUSH,
+# TTL repair and deny-cache checks against a real server.
+RATELIMIT_REDIS_ADDR=127.0.0.1:6379 go test -race -tags=integration -run TestRedisLimiter ./ratelimit/
 ```
+
+See [runnable examples](../examples/ratelimit/README.md).

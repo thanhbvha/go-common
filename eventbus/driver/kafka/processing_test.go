@@ -7,8 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -75,7 +75,7 @@ func processingRecord(partition int32, offset int64) *kgo.Record {
 }
 
 func TestOffsetCoordinatorCommitsOnlyContiguousSettlements(t *testing.T) {
-	// DS-41/51: a higher completed offset cannot advance the group past a
+	// A higher completed offset cannot advance the group past a
 	// lower unsettled offset, while an independent partition can commit.
 	synctest.Test(t, func(t *testing.T) {
 		client := &processingConsumer{}
@@ -341,7 +341,7 @@ func TestConsumeAllowsRebalanceOnlyAfterSettlement(t *testing.T) {
 }
 
 func TestPartitionProcessingOrderAndConcurrency(t *testing.T) {
-	// DS-51/53: a slow lower offset blocks only its own partition.
+	// A slow lower offset blocks only its own partition.
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -395,7 +395,7 @@ func TestPartitionProcessingOrderAndConcurrency(t *testing.T) {
 }
 
 func TestPartitionProcessingBoundsPollingAndCancellation(t *testing.T) {
-	// DS-71/73: no new batch while records are unsettled; cancellation stops intake.
+	// No new batch while records are unsettled; cancellation stops intake.
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		client := &processingConsumer{records: []*kgo.Record{processingRecord(0, 0), processingRecord(0, 1), processingRecord(1, 0), processingRecord(1, 1), processingRecord(2, 0)}}

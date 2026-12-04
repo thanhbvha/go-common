@@ -2,12 +2,13 @@
 package fiberlog
 
 import (
+	"errors"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
-	"github.com/thanhbvha/go-common/internal/httpkit"
-	"github.com/thanhbvha/go-common/logger"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/internal/httpkit"
+	"github.com/thanhbvha/go-common/v2/logger"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
 )
 
 // Middleware creates a custom request logging middleware for Fiber
@@ -26,19 +27,22 @@ func Middleware() fiber.Handler {
 
 		duration := time.Since(start)
 
-		// Get Request ID from Header or Locals
-		requestID := c.Get("X-Request-ID")
+		// Prefer the ID validated by RequestIDMiddleware; the raw header is untrusted.
+		requestID, _ := c.Locals("request_id").(string)
 		if requestID == "" {
-			if id, ok := c.Locals("request_id").(string); ok {
-				requestID = id
-			}
+			requestID = c.Get(httpkit.RequestIDHeader)
 		}
 
-		// Get request & response body safely
-		// reqBody := c.Body()
-		// respBody := c.Response().Body()
-		reqBody := []byte{}
-		respBody := []byte{}
+		// Fiber's error handler runs after middleware, so the response status is
+		// not set yet when c.Next returns an error. Derive it the way the handler will.
+		status := c.Response().StatusCode()
+		if err != nil {
+			status = fiber.StatusInternalServerError
+			var fe *fiber.Error
+			if errors.As(err, &fe) {
+				status = fe.Code
+			}
+		}
 
 		// Initialize Entry
 		entry := logger.LogEntry{
@@ -46,13 +50,13 @@ func Middleware() fiber.Handler {
 			RequestID: requestID,
 			Method:    c.Method(),
 			Path:      path,
-			Status:    c.Response().StatusCode(),
+			Status:    status,
 			Latency:   duration.String(),
 			IP:        c.IP(),
 			ServerIP:  logger.LocalServerIP,
 			UserAgent: c.Get(fiber.HeaderUserAgent),
-			Request:   logger.SafeStringBytes(reqBody, 1024),  // Take only the first 1KB
-			Response:  logger.SafeStringBytes(respBody, 2048), // Take only the first 2KB
+			Request:   "",
+			Response:  "",
 		}
 
 		// Log via the core logger library
@@ -71,14 +75,14 @@ func Middleware() fiber.Handler {
 func RequestIDMiddleware() fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		// Get request id from header if exists
-		requestID := httpkit.RequestID(c.Get("X-Request-ID"))
+		requestID := httpkit.RequestID(c.Get(httpkit.RequestIDHeader))
 
 		// Attach to context for use throughout the request lifecycle
 		c.Locals("request_id", requestID)
 		c.SetUserContext(ctxkey.SetRequestID(c.UserContext(), requestID))
 
 		// Set header in response for client
-		c.Set("X-Request-ID", requestID)
+		c.Set(httpkit.RequestIDHeader, requestID)
 
 		// Continue
 		return c.Next()

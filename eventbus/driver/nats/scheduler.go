@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	"github.com/google/uuid"
 	gonats "github.com/nats-io/nats.go"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 const (
@@ -663,7 +663,7 @@ func natsSchedulerOperation(err error) string {
 	return "dispatch"
 }
 
-// migrateLegacyDelayed transfers the P4.2 timestamp_ID records into v2 keys.
+// migrateLegacyDelayed transfers the legacy timestamp_ID records into v2 keys.
 // Create-before-delete makes interruption duplicate-prone rather than lossy.
 func (t *natsTransport) migrateLegacyDelayed(ctx context.Context, topo transport.Topology, kv gonats.KeyValue, now time.Time, limit int) (int, error) {
 	migrated := 0

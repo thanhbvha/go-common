@@ -1,12 +1,40 @@
 package transport
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 const (
 	MaxDLQReasonBytes        = 64
 	MaxDLQErrorCodeBytes     = 64
 	MaxEncodedDLQRecordBytes = 2 * 1024 * 1024
+	// MaxDLQDetailBytes bounds Decision.Detail / DeadLetter.Detail.
+	MaxDLQDetailBytes = 512
 )
+
+// SanitizeDLQDetail makes an application-supplied detail safe to store: it
+// drops invalid UTF-8 and control characters (including newlines, so a record
+// cannot forge extra log lines) and cuts the result to MaxDLQDetailBytes on a
+// rune boundary. It cannot judge the content: keeping secrets out of the text
+// is the Redactor's job.
+func SanitizeDLQDetail(detail string) string {
+	if detail == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range detail {
+		if r == utf8.RuneError || unicode.IsControl(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > MaxDLQDetailBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // NormalizeDecisionMetadata returns bounded fixed-code metadata suitable for
 // logs and durable DLQ records. Cause is deliberately never rendered.

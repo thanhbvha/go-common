@@ -7,10 +7,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	"github.com/thanhbvha/go-common/examples/eventbus/internal/demo"
-	"github.com/thanhbvha/go-common/utils/graceful"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/examples/eventbus/internal/demo"
+	"github.com/thanhbvha/go-common/v2/utils/graceful"
 )
 
 func main() {
@@ -134,7 +134,7 @@ func enqueueScenarios(ctx context.Context, bus eventbus.Bus, tr transport.Transp
 			}
 		}
 	} else {
-		logger.Info("dedupe scenario skipped", "reason", "transport does not advertise TopologyDeduper")
+		logger.Info("dedupe scenario skipped", "reason", "transport does not advertise PublicationDeduperWithResult")
 	}
 	return nil
 }

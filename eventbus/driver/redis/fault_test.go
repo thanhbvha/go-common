@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 var errSyntheticResponseLoss = errors.New("synthetic response loss after Redis success")
@@ -46,7 +46,7 @@ func (h *postSuccessErrorHook) ProcessPipelineHook(next goredis.ProcessPipelineH
 	return next
 }
 
-// DS-10/20: a publish response can be ambiguous, but an executed atomic
+// A publish response can be ambiguous, but an executed atomic
 // capacity-check-and-XADD script remains durable. The caller receives an error
 // and may retry, so duplication is allowed; silent loss is not.
 func TestPublishResponseLossLeavesAcceptedSource(t *testing.T) {
@@ -109,7 +109,7 @@ func TestConnectionFailureBeforePublishAndAckKeepsState(t *testing.T) {
 	})
 }
 
-// DS-40/42/44: retry and DLQ scripts may commit before their response is lost.
+// Retry and DLQ scripts may commit before their response is lost.
 // Retrying must observe the missing pending source and must not write a second
 // destination record.
 func TestTransferResponseLossIsIdempotent(t *testing.T) {

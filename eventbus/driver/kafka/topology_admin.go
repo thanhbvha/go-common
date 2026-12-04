@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -32,9 +32,13 @@ func (e *PartitionExpansionError) Error() string {
 
 func (e *PartitionExpansionError) Unwrap() error { return e.Err }
 
-// ExpandPartitions explicitly increases main, DLQ, and delay-tier partition
-// counts. Startup never calls this method because key-to-partition mapping can
-// change and break ordering across the transition.
+// ExpandPartitions explicitly increases partition counts. Startup never calls
+// it because key-to-partition mapping can change and break ordering across the
+// transition.
+//
+// It expands the main topic and the subscriber retry topics. The DLQ and delay
+// topics follow them unless the topology sets WithAuxPartitions; then they are
+// left alone and ExpandAuxPartitions expands them.
 func (t *kafkaTransport) ExpandPartitions(ctx context.Context, topology transport.Topology, target int32) (PartitionExpansionResult, error) {
 	result := PartitionExpansionResult{Target: target, Topics: make(map[string]bool)}
 	if err := t.ValidateTopology(topology); err != nil {
@@ -43,22 +47,55 @@ func (t *kafkaTransport) ExpandPartitions(ctx context.Context, topology transpor
 	if err := requireTargetedEventLayout(topology); err != nil {
 		return result, err
 	}
-	if target <= 0 {
+	if target <= 0 { // before any broker call
 		return result, fmt.Errorf("kafka: partition target must be positive")
 	}
-	topics := []string{t.mainTopic(topology), t.dlqTopic(topology)}
-	if topologyDelayEnabled(topology) {
-		topics = append(topics, t.delayTopics(topology)...)
-	}
+	topics := []string{t.mainTopic(topology)}
 	if topology.Kind == transport.EventTopology {
-		if topologyDelayEnabled(topology) {
-			topics = append(topics, t.targetedDelayTopics(topology)...)
-		}
 		privateTopics, err := t.registeredPrivateTopics(ctx, topology)
 		if err != nil {
 			return result, err
 		}
 		topics = append(topics, privateTopics...)
+	}
+	if _, separate := topology.Options[kafkaAuxPartitionsOption]; !separate {
+		topics = append(topics, t.auxTopics(topology)...)
+	}
+	return t.expandTopics(ctx, result, topics)
+}
+
+// ExpandAuxPartitions expands only the DLQ and delay topics of a topology that
+// sets WithAuxPartitions. Without that option they track WithPartitions, so
+// expanding them alone would break that tie: use ExpandPartitions instead.
+func (t *kafkaTransport) ExpandAuxPartitions(ctx context.Context, topology transport.Topology, target int32) (PartitionExpansionResult, error) {
+	result := PartitionExpansionResult{Target: target, Topics: make(map[string]bool)}
+	if err := t.ValidateTopology(topology); err != nil {
+		return result, err
+	}
+	if _, separate := topology.Options[kafkaAuxPartitionsOption]; !separate {
+		return result, errors.New("kafka: auxiliary partitions follow WithPartitions unless WithAuxPartitions is set; use ExpandPartitions")
+	}
+	return t.expandTopics(ctx, result, t.auxTopics(topology))
+}
+
+// auxTopics lists the DLQ and delay topics, which WithAuxPartitions sizes.
+func (t *kafkaTransport) auxTopics(topology transport.Topology) []string {
+	topics := []string{t.dlqTopic(topology)}
+	if topologyDelayEnabled(topology) {
+		topics = append(topics, t.delayTopics(topology)...)
+		if topology.Kind == transport.EventTopology {
+			topics = append(topics, t.targetedDelayTopics(topology)...)
+		}
+	}
+	return topics
+}
+
+// expandTopics raises topics, which must all share one count, to the target.
+// Nothing is touched unless every topic is consistent and the target is not a
+// decrease.
+func (t *kafkaTransport) expandTopics(ctx context.Context, result PartitionExpansionResult, topics []string) (PartitionExpansionResult, error) {
+	if result.Target <= 0 {
+		return result, fmt.Errorf("kafka: partition target must be positive")
 	}
 	topics = uniqueStrings(topics)
 	metadata, err := t.adm.Metadata(ctx, topics...)
@@ -80,6 +117,7 @@ func (t *kafkaTransport) ExpandPartitions(ctx context.Context, topology transpor
 			return result, fmt.Errorf("kafka: related topic %q has %d partitions, want %d", topic, count, result.Previous)
 		}
 	}
+	target := result.Target
 	if target < result.Previous {
 		return result, fmt.Errorf("kafka: partition count cannot decrease from %d to %d", result.Previous, target)
 	}

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func TestDeliveryAllowsOnlyOneTerminalSettlement(t *testing.T) {
@@ -154,18 +154,21 @@ func TestMemoryPublicationDedupeRequiresConfirmedState(t *testing.T) {
 	backend := New().(*memoryTransport)
 	ctx := context.Background()
 	topo := transport.Topology{Namespace: "dedupe", JobType: "task"}
-	state, err := backend.BeginPublication(ctx, topo, "same", "owner-1", time.Minute)
+	reservation, err := backend.BeginPublicationWithResult(ctx, topo, "same", "owner-1", time.Minute)
+	state := reservation.State
 	if err != nil || state != transport.DedupeReservationAcquired {
 		t.Fatalf("begin = %d, %v", state, err)
 	}
-	state, err = backend.BeginPublication(ctx, topo, "same", "owner-2", time.Minute)
+	reservation, err = backend.BeginPublicationWithResult(ctx, topo, "same", "owner-2", time.Minute)
+	state = reservation.State
 	if err != nil || state != transport.DedupeReservationPending {
 		t.Fatalf("pending = %d, %v", state, err)
 	}
 	if err := backend.ConfirmPublication(ctx, topo, "same", "owner-1"); err != nil {
 		t.Fatal(err)
 	}
-	state, err = backend.BeginPublication(ctx, topo, "same", "owner-3", time.Minute)
+	reservation, err = backend.BeginPublicationWithResult(ctx, topo, "same", "owner-3", time.Minute)
+	state = reservation.State
 	if err != nil || state != transport.DedupeReservationPublished {
 		t.Fatalf("published = %d, %v", state, err)
 	}

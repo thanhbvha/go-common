@@ -15,6 +15,9 @@ import (
 )
 
 var (
+	// ErrAuthBackendUnavailable identifies a failed authentication dependency,
+	// distinct from invalid credentials. HTTP adapters map it to generic 503.
+	ErrAuthBackendUnavailable   = errors.New("auth: authentication backend unavailable")
 	ErrInvalidToken             = errors.New("auth: invalid token")
 	ErrExpiredToken             = errors.New("auth: token is expired")
 	ErrTokenRevoked             = errors.New("auth: token is revoked")
@@ -26,34 +29,40 @@ var (
 	ErrPayloadTooLarge          = errors.New("auth: payload exceeds configured size limit")
 	ErrInvalidManager           = errors.New("auth: manager is nil")
 	ErrTokenIDExtractorRequired = errors.New("auth: token ID extractor is required for revocation")
+	// ErrIssuerAudienceRequired is returned when a manager is built without an
+	// issuer and audience and AllowUnboundTokens is not set.
+	ErrIssuerAudienceRequired = errors.New("auth: issuer and audience are required (or set AllowUnboundTokens)")
+	// ErrSessionBindingNeedsRevocation is returned when RevocationBySession is
+	// set without a Revocation checker.
+	ErrSessionBindingNeedsRevocation = errors.New("auth: RevocationBySession requires a Revocation checker")
+	// ErrKeyUsageExceeded is returned when one AES-GCM key has encrypted 2^32
+	// payloads in this process; rotate the encryption key.
+	ErrKeyUsageExceeded = errors.New("auth: encryption key usage limit reached; rotate the key")
 )
 
 // Manager is the core component for standard JWT operations.
 type Manager struct {
-	signingKeys       KeyProvider
-	revocation        RevocationChecker
-	issuer            string
-	audience          []string
-	leeway            time.Duration
-	maxLifetime       time.Duration
-	clock             Clock
-	maxTokenSize      int
-	maxPayloadSize    int
-	parser            *jwt.Parser
-	allowLegacyClaims bool
-}
-
-// NewManager creates a new JWT Manager.
-// secretKey must be at least 32 characters for adequate HMAC-SHA256 security.
-//
-// Deprecated: use NewManagerWithOptions. This compatibility constructor
-// accepts legacy claims and cannot configure issuer, audience, or revocation.
-func NewManager(secretKey string) (*Manager, error) {
-	return NewManagerWithOptions(ManagerOptions{SecretKey: secretKey, AllowLegacyClaims: true})
+	signingKeys         KeyProvider
+	revocation          RevocationChecker
+	revocationBySession bool
+	issuer              string
+	audience            []string
+	leeway              time.Duration
+	maxLifetime         time.Duration
+	clock               Clock
+	maxTokenSize        int
+	maxPayloadSize      int
+	parser              *jwt.Parser
 }
 
 // NewManagerWithOptions creates a JWT manager with claim-validation policy.
 func NewManagerWithOptions(opts ManagerOptions) (*Manager, error) {
+	if opts.SigningKeys != nil && isNilValue(opts.SigningKeys) {
+		return nil, ErrInvalidKey
+	}
+	if opts.Revocation != nil && isNilValue(opts.Revocation) {
+		return nil, ErrInvalidManager
+	}
 	if opts.MaxTokenSize < 0 || opts.MaxPayloadSize < 0 {
 		return nil, ErrInvalidDuration
 	}
@@ -68,22 +77,25 @@ func NewManagerWithOptions(opts ManagerOptions) (*Manager, error) {
 			return nil, err
 		}
 	}
-	issuer, audience, leeway, maxLifetime, clock, err := normalizeTokenOptions(opts.Issuer, opts.Audience, opts.Leeway, opts.MaxLifetime, opts.Clock)
+	if err := validateSessionBinding(opts.RevocationBySession, opts.Revocation); err != nil {
+		return nil, err
+	}
+	issuer, audience, leeway, maxLifetime, clock, err := normalizeTokenOptions(opts.Issuer, opts.Audience, opts.Leeway, opts.MaxLifetime, opts.Clock, opts.AllowUnboundTokens)
 	if err != nil {
 		return nil, err
 	}
 	return &Manager{
-		signingKeys:       provider,
-		revocation:        opts.Revocation,
-		issuer:            issuer,
-		audience:          audience,
-		leeway:            leeway,
-		maxLifetime:       maxLifetime,
-		clock:             clock,
-		maxTokenSize:      normalizeSizeLimit(opts.MaxTokenSize, DefaultMaxTokenSize),
-		maxPayloadSize:    normalizeSizeLimit(opts.MaxPayloadSize, DefaultMaxPayloadSize),
-		parser:            jwt.NewParser(parserOptions(issuer, audience, leeway, clock)...),
-		allowLegacyClaims: opts.AllowLegacyClaims,
+		signingKeys:         provider,
+		revocation:          opts.Revocation,
+		revocationBySession: opts.RevocationBySession,
+		issuer:              issuer,
+		audience:            audience,
+		leeway:              leeway,
+		maxLifetime:         maxLifetime,
+		clock:               clock,
+		maxTokenSize:        normalizeSizeLimit(opts.MaxTokenSize, DefaultMaxTokenSize),
+		maxPayloadSize:      normalizeSizeLimit(opts.MaxPayloadSize, DefaultMaxPayloadSize),
+		parser:              jwt.NewParser(parserOptions(issuer, audience, leeway, clock, signingAlgorithms)...),
 	}, nil
 }
 
@@ -102,6 +114,9 @@ func (m *Manager) GenerateTokenContext(ctx context.Context, user UserInfo, durat
 	}
 	if err := validateLifetime(duration, m.maxLifetime); err != nil {
 		return "", err
+	}
+	if m.revocationBySession && strings.TrimSpace(user.SessionID) == "" {
+		return "", fmt.Errorf("%w: session ID is required", ErrInvalidIdentity)
 	}
 	if err := validatePayloadSize(user, m.maxPayloadSize); err != nil {
 		return "", err
@@ -128,11 +143,9 @@ func (m *Manager) GenerateTokenContext(ctx context.Context, user UserInfo, durat
 		},
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	token.Header["kid"] = key.ID
-	signedToken, err := token.SignedString(key.Value)
+	signedToken, err := signToken(key, claims)
 	if err != nil {
-		return "", fmt.Errorf("failed to sign token: %w", err)
+		return "", err
 	}
 	if len(signedToken) > m.maxTokenSize {
 		return "", ErrTokenTooLarge
@@ -157,13 +170,7 @@ func (m *Manager) ValidateTokenContext(ctx context.Context, tokenString string) 
 	if len(tokenString) > m.maxTokenSize {
 		return nil, ErrTokenTooLarge
 	}
-	token, err := m.parser.ParseWithClaims(tokenString, &CustomClaims{}, func(t *jwt.Token) (interface{}, error) {
-		if t.Method != jwt.SigningMethodHS256 {
-			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-		}
-		keyID, _ := t.Header["kid"].(string)
-		return resolveKey(ctx, m.signingKeys, keyID, false)
-	})
+	token, err := m.parser.ParseWithClaims(tokenString, &CustomClaims{}, verificationKeyfunc(ctx, m.signingKeys))
 
 	if err != nil {
 		if errors.Is(err, jwt.ErrTokenExpired) {
@@ -176,30 +183,19 @@ func (m *Manager) ValidateTokenContext(ctx context.Context, tokenString string) 
 	if !ok || !token.Valid {
 		return nil, ErrInvalidToken
 	}
-	if err := validateUserClaims(claims.UserInfo, claims.RegisteredClaims, m.maxLifetime, m.allowLegacyClaims); err != nil {
+	if err := validatePayloadSize(claims.UserInfo, m.maxPayloadSize); err != nil {
 		return nil, err
 	}
-	if err := checkRevocation(ctx, m.revocation, claims.ID); err != nil {
+	if err := validateUserClaims(claims.UserInfo, claims.RegisteredClaims, m.maxLifetime); err != nil {
+		return nil, err
+	}
+	id, err := revocationID(m.revocationBySession, claims.UserInfo.SessionID, claims.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRevocation(ctx, m.revocation, id); err != nil {
 		return nil, err
 	}
 
 	return claims, nil
-}
-
-// ExtractUserInfo is a convenient wrapper around ValidateToken to return just the UserInfo.
-//
-// Deprecated: use ValidateTokenContext to retain registered claims needed for
-// authorization, auditing, and revocation.
-func (m *Manager) ExtractUserInfo(tokenString string) (*UserInfo, error) {
-	return m.ExtractUserInfoContext(context.Background(), tokenString)
-}
-
-// ExtractUserInfoContext validates a token, including optional revocation,
-// using the caller's context.
-func (m *Manager) ExtractUserInfoContext(ctx context.Context, tokenString string) (*UserInfo, error) {
-	claims, err := m.ValidateTokenContext(ctx, tokenString)
-	if err != nil {
-		return nil, err
-	}
-	return &claims.UserInfo, nil
 }

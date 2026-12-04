@@ -3,21 +3,21 @@ package redispubsub
 
 import (
 	"context"
-	stdjson "encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/logger"
-	panicrecovery "github.com/thanhbvha/go-common/recovery"
-	"github.com/thanhbvha/go-common/redis"
-	"github.com/thanhbvha/go-common/websocket/internal/wsrecovery"
-	"github.com/thanhbvha/go-common/websocket/pool"
-	"github.com/thanhbvha/go-common/websocket/pubsub"
+	"github.com/thanhbvha/go-common/v2/logger"
+	panicrecovery "github.com/thanhbvha/go-common/v2/recovery"
+	"github.com/thanhbvha/go-common/v2/redis"
+	"github.com/thanhbvha/go-common/v2/websocket/internal/wsrecovery"
+	"github.com/thanhbvha/go-common/v2/websocket/pool"
+	"github.com/thanhbvha/go-common/v2/websocket/pubsub"
 )
 
 // Manager manages subscriptions and publication of messages across multiple instances in a cluster.
@@ -38,72 +38,70 @@ type Manager struct {
 	reconnectSuccesses atomic.Uint64
 	reconnectFailures  atomic.Uint64
 	lastReconnectError string
+	auth               *pubsub.Authenticator
+	maxMessageBytes    int
+	rejected           atomic.Uint64
+	dropLog            pubsub.DropLog
+	execPartitions     int
+	execQueueSize      int
 }
 
-var (
-	globalManager *Manager
-	managerOnce   sync.Once
-)
+// Option customizes a Manager at construction.
+type Option func(*Manager)
 
-// GetGlobalManager returns the default singleton Manager initialized with the default Redis client.
-func GetGlobalManager() *Manager {
-	managerOnce.Do(func() {
-		globalManager = NewManager()
-	})
-	return globalManager
+// WithAuthenticator signs outbound and verifies inbound broker messages.
+func WithAuthenticator(auth *pubsub.Authenticator) Option {
+	return func(m *Manager) { m.auth = auth }
 }
 
-// NewManager instantiates a new Manager. If the default Redis client is not set,
-// it gracefully falls back to standalone loopback mode to support zero-config standalone runs.
-func NewManager() *Manager {
-	ctx, cancel := context.WithCancel(context.Background())
-
-	client, _ := redis.LookupDefault()
-
-	if client == nil {
-		logger.WarnAsync("Redis default client not set. WebSocket PubSub will run in standalone loopback mode.")
+// WithExecutor sizes the dispatch executor (default 4 partitions x 256 slots).
+// Handlers for the same user, room or shard stay ordered within a partition.
+func WithExecutor(partitions, queueSize int) Option {
+	return func(m *Manager) {
+		if partitions > 0 && queueSize > 0 {
+			m.execPartitions, m.execQueueSize = partitions, queueSize
+		}
 	}
-
-	manager := &Manager{
-		redisClient:   client,
-		nodeID:        pubsub.GenerateNodeID(),
-		subscribers:   make(map[string]*goredis.PubSub),
-		desired:       make(map[string]struct{}),
-		handlers:      make(map[string]map[pubsub.HandlerRegistration]func(*pubsub.CrossNodeMessage)),
-		registrations: make(map[pubsub.HandlerRegistration]string),
-		ctx:           ctx,
-		cancel:        cancel,
-		executor:      pool.NewPartitionedExecutor(4, 256),
-		failurePolicy: pubsub.AllowStandalone,
-	}
-	manager.supervisorWG.Add(1)
-	go manager.superviseSubscriptions()
-	return manager
 }
 
-// NewManagerWithClient instantiates a new Manager with a custom, user-provided Redis client.
-func NewManagerWithClient(client *redis.Client) *Manager {
-	if client == nil {
-		return NewManagerWithClientAndPolicy(nil, pubsub.AllowStandalone)
+// WithMaxMessageBytes bounds an inbound payload before it is decoded.
+func WithMaxMessageBytes(n int) Option {
+	return func(m *Manager) {
+		if n > 0 {
+			m.maxMessageBytes = n
+		}
 	}
-	return NewManagerWithClientAndPolicy(client, pubsub.StayUnready)
 }
 
-func NewManagerWithClientAndPolicy(client *redis.Client, policy pubsub.ClusterFailurePolicy) *Manager {
+// NewManagerWithClient instantiates a Manager on a user-provided Redis client.
+// It stays unready while the client is nil or disconnected. A nil client is a
+// misconfiguration in a cluster, so it is not silently treated as standalone;
+// opt in explicitly with NewManagerWithClientAndPolicy and pubsub.AllowStandalone.
+func NewManagerWithClient(client *redis.Client, options ...Option) *Manager {
+	return NewManagerWithClientAndPolicy(client, pubsub.StayUnready, options...)
+}
+
+// NewManagerWithClientAndPolicy is NewManagerWithClient with an explicit
+// behaviour for an unavailable broker.
+func NewManagerWithClientAndPolicy(client *redis.Client, policy pubsub.ClusterFailurePolicy, options ...Option) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	manager := &Manager{
-		redisClient:   client,
-		nodeID:        pubsub.GenerateNodeID(),
-		subscribers:   make(map[string]*goredis.PubSub),
-		desired:       make(map[string]struct{}),
-		handlers:      make(map[string]map[pubsub.HandlerRegistration]func(*pubsub.CrossNodeMessage)),
-		registrations: make(map[pubsub.HandlerRegistration]string),
-		ctx:           ctx,
-		cancel:        cancel,
-		executor:      pool.NewPartitionedExecutor(4, 256),
-		failurePolicy: policy,
+		maxMessageBytes: pubsub.DefaultMaxMessageBytes,
+		redisClient:     client,
+		nodeID:          pubsub.GenerateNodeID(),
+		subscribers:     make(map[string]*goredis.PubSub),
+		desired:         make(map[string]struct{}),
+		handlers:        make(map[string]map[pubsub.HandlerRegistration]func(*pubsub.CrossNodeMessage)),
+		registrations:   make(map[pubsub.HandlerRegistration]string),
+		ctx:             ctx,
+		cancel:          cancel,
+		failurePolicy:   policy,
 	}
+	for _, option := range options {
+		option(manager)
+	}
+	manager.startExecutor()
 	manager.supervisorWG.Add(1)
 	go manager.superviseSubscriptions()
 	return manager
@@ -145,23 +143,34 @@ func (psm *Manager) Subscribe(channels ...string) error {
 		return fmt.Errorf("redis client is not configured")
 	}
 
+	// Broker round trips run outside psm.mu so a slow Redis cannot block
+	// RegisterHandler, GetStats or message dispatch.
 	psm.mu.Lock()
-	defer psm.mu.Unlock()
-
+	missing := make([]string, 0, len(channels))
 	for _, channel := range channels {
 		psm.desired[channel] = struct{}{}
-		if _, exists := psm.subscribers[channel]; exists {
-			continue // Already subscribed
+		if _, exists := psm.subscribers[channel]; !exists {
+			missing = append(missing, channel)
 		}
+	}
+	psm.mu.Unlock()
 
-		pubsub, err := psm.redisClient.Subscribe(psm.ctx, channel)
-		if err != nil || pubsub == nil {
+	for _, channel := range missing {
+		sub, err := psm.redisClient.Subscribe(psm.ctx, channel)
+		if err != nil || sub == nil {
 			return fmt.Errorf("failed to subscribe to channel: %s, err: %v", channel, err)
 		}
-
-		psm.subscribers[channel] = pubsub
-
-		go psm.handleChannelMessages(channel, pubsub)
+		psm.mu.Lock()
+		_, desired := psm.desired[channel]
+		_, exists := psm.subscribers[channel]
+		if !desired || exists { // unsubscribed or raced by another Subscribe meanwhile
+			psm.mu.Unlock()
+			_ = sub.Close()
+			continue
+		}
+		psm.subscribers[channel] = sub
+		psm.mu.Unlock()
+		go psm.handleChannelMessages(channel, sub)
 	}
 
 	logger.InfoAsync("Subscribed to channels", "node_id", psm.nodeID, "channels", channels)
@@ -174,27 +183,35 @@ func (psm *Manager) Unsubscribe(channels ...string) error {
 		return nil // No-op in standalone/test mode
 	}
 
+	// Detach under the lock, talk to the broker outside it.
+	type detached struct {
+		channel string
+		sub     *goredis.PubSub
+	}
 	psm.mu.Lock()
-	defer psm.mu.Unlock()
-
+	var subs []detached
 	for _, channel := range channels {
 		delete(psm.desired, channel)
-		pubsub, exists := psm.subscribers[channel]
-		if !exists {
-			continue
+		if sub, exists := psm.subscribers[channel]; exists {
+			delete(psm.subscribers, channel)
+			subs = append(subs, detached{channel, sub})
 		}
+	}
+	psm.mu.Unlock()
 
-		if err := pubsub.Unsubscribe(psm.ctx, channel); err != nil {
-			logger.ErrorAsync("Failed to unsubscribe from channel", "channel", channel, "error", err)
-			return err
+	var firstErr error
+	for _, d := range subs {
+		if err := d.sub.Unsubscribe(psm.ctx, d.channel); err != nil {
+			logger.ErrorAsync("Failed to unsubscribe from channel", "channel", d.channel, "error", err)
+			firstErr = errors.Join(firstErr, err)
 		}
-
-		if err := pubsub.Close(); err != nil {
-			logger.ErrorAsync("Failed to close pubsub", "channel", channel, "error", err)
-			return err
+		if err := d.sub.Close(); err != nil {
+			logger.ErrorAsync("Failed to close pubsub", "channel", d.channel, "error", err)
+			firstErr = errors.Join(firstErr, err)
 		}
-
-		delete(psm.subscribers, channel)
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 
 	logger.InfoAsync("Unsubscribed from channels", "node_id", psm.nodeID, "channels", channels)
@@ -239,14 +256,19 @@ func (psm *Manager) cleanupSubscription(channel string, subscription *goredis.Pu
 
 // processMessage decodes and directs a single payload to its corresponding handler.
 func (psm *Manager) processMessage(channel, payload string) {
-	if !stdjson.Valid([]byte(payload)) {
+	raw, err := psm.auth.Open([]byte(payload), psm.maxMessageBytes)
+	if err != nil {
+		psm.rejected.Add(1)
+		logger.WarnAsync("Rejected cross-node message", "reason", err.Error(), "channel", channel, "payloadBytes", len(payload))
 		return
 	}
-	var message pubsub.CrossNodeMessage
-	if err := json.Unmarshal([]byte(payload), &message); err != nil {
-		logger.ErrorAsync("Failed to unmarshal cross-node message", "error", err, "channel", channel, "payloadBytes", len(payload))
+	decoded, err := pubsub.DecodeCrossNodeMessage(raw, psm.maxMessageBytes)
+	if err != nil {
+		psm.rejected.Add(1)
+		logger.WarnAsync("Rejected cross-node message", "reason", err.Error(), "channel", channel, "payloadBytes", len(payload))
 		return
 	}
+	message := *decoded
 
 	// Skip messages generated by this node
 	if message.NodeID == psm.nodeID {
@@ -268,7 +290,7 @@ func (psm *Manager) processMessage(channel, payload string) {
 			handler(&message)
 			return nil
 		}); err != nil {
-			logger.ErrorAsync("WebSocket pubsub dispatch rejected", "error", err)
+			psm.dropLog.Report(err)
 		}
 	}
 }
@@ -298,7 +320,7 @@ func (psm *Manager) Publish(channel string, message *pubsub.CrossNodeMessage) er
 				handler(message)
 				return nil
 			}); err != nil {
-				logger.ErrorAsync("WebSocket pubsub dispatch rejected", "error", err)
+				psm.dropLog.Report(err)
 			}
 		}
 		return nil
@@ -307,6 +329,9 @@ func (psm *Manager) Publish(channel string, message *pubsub.CrossNodeMessage) er
 	data, err := json.Marshal(message)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
+	}
+	if data, err = psm.auth.Seal(data); err != nil {
+		return fmt.Errorf("failed to seal message: %w", err)
 	}
 
 	return psm.redisClient.Publish(psm.ctx, channel, data)
@@ -426,16 +451,6 @@ func (psm *Manager) NotifyShardDestroy(shardID string) error {
 	return psm.Publish("system", message)
 }
 
-// SendNodeStatus publishes node status metrics to the system control topic.
-func (psm *Manager) SendNodeStatus(data map[string]interface{}) error {
-	message := &pubsub.CrossNodeMessage{
-		Type: pubsub.MessageTypeNodeStatus,
-		Data: data,
-	}
-
-	return psm.Publish("system", message)
-}
-
 // GetNodeID returns the unique identifier of the current cluster node.
 func (psm *Manager) GetNodeID() string {
 	return psm.nodeID
@@ -465,6 +480,7 @@ func (psm *Manager) GetStats() map[string]interface{} {
 		"handlers":             handlers,
 		"mode":                 map[bool]string{true: "redis", false: "standalone"}[psm.redisClient != nil],
 		"dispatch":             psm.executor.Stats(),
+		"rejected_messages":    psm.rejected.Load(),
 		"ready":                psm.readyLocked(),
 		"reconnect_state":      psm.reconnectStateLocked(),
 		"reconnect_attempts":   psm.reconnectAttempts.Load(),
@@ -619,4 +635,11 @@ func messagePartitionKey(message *pubsub.CrossNodeMessage) string {
 		return "room:" + message.RoomID
 	}
 	return "shard:" + message.ShardID
+}
+
+func (psm *Manager) startExecutor() {
+	if psm.execPartitions <= 0 || psm.execQueueSize <= 0 {
+		psm.execPartitions, psm.execQueueSize = 4, 256
+	}
+	psm.executor = pool.NewPartitionedExecutor(psm.execPartitions, psm.execQueueSize)
 }

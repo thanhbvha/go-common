@@ -1,53 +1,33 @@
-// Package echolimit provides rate limiting middleware for Echo.
+// Package echolimit adapts checked rate limiting to echo.
 package echolimit
 
 import (
-	"net/http"
-	"strconv"
-	"time"
-
 	"github.com/labstack/echo/v4"
-	"github.com/thanhbvha/go-common/ratelimit"
-	echoresp "github.com/thanhbvha/go-common/web/response/echo"
+	"github.com/thanhbvha/go-common/v2/internal/httpkit"
+	"github.com/thanhbvha/go-common/v2/ratelimit"
+	echoresp "github.com/thanhbvha/go-common/v2/web/response/echo"
 )
 
-// KeyGenerator is a function that extracts a unique key from the Echo context.
 type KeyGenerator func(echo.Context) string
 
-// DefaultKeyGenerator uses the Client IP as the rate limit key.
-func DefaultKeyGenerator(c echo.Context) string {
-	return c.RealIP()
-}
-
-// Middleware creates a Rate Limit middleware for Echo.
-func Middleware(limiter ratelimit.Limiter, cfg ratelimit.Config, keyGen KeyGenerator) echo.MiddlewareFunc {
+// DefaultKeyGenerator uses the framework resolver (configure trusted proxies before
+// serving) and buckets IPv6 by /64.
+func DefaultKeyGenerator(c echo.Context) string { return httpkit.NormalizeIPKey(c.RealIP()) }
+func Middleware(limiter ratelimit.Limiter, cfg ratelimit.MiddlewareConfig, keyGen KeyGenerator) (echo.MiddlewareFunc, error) {
+	if err := ratelimit.ValidateMiddleware(limiter, cfg); err != nil {
+		return nil, err
+	}
 	if keyGen == nil {
 		keyGen = DefaultKeyGenerator
 	}
-
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			key := keyGen(c)
-			if key == "" {
-				return next(c)
+			d := cfg.Check(c.Request().Context(), limiter, keyGen(c))
+			d.SetHeaders(c.Response().Header().Set)
+			if !d.Proceed {
+				return echoresp.Error(c, d.Status, d.Message)
 			}
-
-			res, err := limiter.Allow(c.Request().Context(), key, cfg)
-			if err != nil || res == nil {
-				// Bypass if Redis is down
-				return next(c)
-			}
-
-			// Set standard RateLimit headers
-			c.Response().Header().Set("X-RateLimit-Limit", strconv.Itoa(cfg.Limit))
-			c.Response().Header().Set("X-RateLimit-Remaining", strconv.Itoa(res.Remaining))
-			c.Response().Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(res.ResetAfter).Unix(), 10))
-
-			if !res.Allowed {
-				return echoresp.Error(c, http.StatusTooManyRequests, "Too many requests, please try again later.")
-			}
-
 			return next(c)
 		}
-	}
+	}, nil
 }

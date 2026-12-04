@@ -2,24 +2,15 @@
 package echohealth
 
 import (
-	"net/http"
-
 	"github.com/labstack/echo/v4"
-	"github.com/thanhbvha/go-common/health"
+	"github.com/thanhbvha/go-common/v2/health"
 )
-
-func statusCode(r health.HealthResponse) int {
-	if r.Status == health.StatusOK {
-		return http.StatusOK
-	}
-	return http.StatusServiceUnavailable
-}
 
 // Handler handles GET /health for Echo.
 func Handler(c *health.Checker) echo.HandlerFunc {
 	return func(ctx echo.Context) error {
 		r := c.CheckHealth(ctx.Request().Context())
-		return ctx.JSON(statusCode(r), r)
+		return ctx.JSON(r.HTTPStatus(), r)
 	}
 }
 
@@ -27,7 +18,7 @@ func Handler(c *health.Checker) echo.HandlerFunc {
 func ReadyHandler(c *health.Checker) echo.HandlerFunc {
 	return func(ctx echo.Context) error {
 		r := c.CheckReadiness(ctx.Request().Context())
-		return ctx.JSON(statusCode(r), r)
+		return ctx.JSON(r.HTTPStatus(), r)
 	}
 }
 
@@ -35,6 +26,6 @@ func ReadyHandler(c *health.Checker) echo.HandlerFunc {
 func LiveHandler(c *health.Checker) echo.HandlerFunc {
 	return func(ctx echo.Context) error {
 		r := c.CheckLiveness(ctx.Request().Context())
-		return ctx.JSON(statusCode(r), r)
+		return ctx.JSON(r.HTTPStatus(), r)
 	}
 }

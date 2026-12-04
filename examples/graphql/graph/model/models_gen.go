@@ -2,6 +2,9 @@
 
 package model
 
+type Mutation struct {
+}
+
 type Post struct {
 	ID       int    `json:"id"`
 	Title    string `json:"title"`

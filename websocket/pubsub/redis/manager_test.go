@@ -5,11 +5,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/websocket/pubsub"
+	"github.com/thanhbvha/go-common/v2/websocket/pubsub"
 )
 
 func TestLoopbackHandlerContinuesAfterPanic(t *testing.T) {
-	manager := NewManagerWithClient(nil)
+	manager := NewManagerWithClientAndPolicy(nil, pubsub.AllowStandalone)
 	t.Cleanup(func() { _ = manager.Shutdown() })
 
 	var calls atomic.Int32

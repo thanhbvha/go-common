@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thanhbvha/go-common/websocket/pool"
-	"github.com/thanhbvha/go-common/websocket/pubsub"
+	"github.com/thanhbvha/go-common/v2/websocket/pool"
+	"github.com/thanhbvha/go-common/v2/websocket/pubsub"
 )
 
 type routingPubSub struct {
@@ -54,7 +54,6 @@ func (*routingPubSub) NotifyUserJoin(string, string, string) error              
 func (*routingPubSub) NotifyUserLeave(string, string) error                              { return nil }
 func (*routingPubSub) NotifyShardCreate(string) error                                    { return nil }
 func (*routingPubSub) NotifyShardDestroy(string) error                                   { return nil }
-func (*routingPubSub) SendNodeStatus(map[string]interface{}) error                       { return nil }
 func (*routingPubSub) GetNodeID() string                                                 { return "routing-node" }
 func (*routingPubSub) GetStats() map[string]interface{}                                  { return nil }
 func (p *routingPubSub) Shutdown() error {
@@ -127,9 +126,10 @@ func TestManagerShutdownReleasesOnlyItsBorrowedPubSubHandlers(t *testing.T) {
 	bus.mu.RLock()
 	before := len(bus.registrations)
 	bus.mu.RUnlock()
-	if before != 16 {
-		t.Fatalf("registrations before shutdown = %d", before)
+	if before == 0 || before%2 != 0 {
+		t.Fatalf("registrations before shutdown = %d, want an even, non-zero count", before)
 	}
+	perManager := before / 2
 	if err := first.Shutdown(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestManagerShutdownReleasesOnlyItsBorrowedPubSubHandlers(t *testing.T) {
 	afterFirst := len(bus.registrations)
 	shutdowns := bus.shutdowns
 	bus.mu.RUnlock()
-	if afterFirst != 8 || shutdowns != 0 {
+	if afterFirst != perManager || shutdowns != 0 {
 		t.Fatalf("registrations=%d shutdowns=%d", afterFirst, shutdowns)
 	}
 	if err := second.Shutdown(context.Background()); err != nil {

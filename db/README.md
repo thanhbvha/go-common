@@ -2,16 +2,16 @@
 
 The `db` directory provides SQL access through GORM, MongoDB access through the
 MongoDB Go driver, and versioned SQL migrations through Goose. These packages are
-part of the single `github.com/thanhbvha/go-common` module and require Go 1.26.0.
+part of the single `github.com/thanhbvha/go-common/v2` module and require Go 1.26.11.
 They are independent of HTTP frameworks and use explicit client/manager ownership.
 
 ## Choose a package
 
 | Package | Purpose | Documentation and examples |
 | --- | --- | --- |
-| `db/orm` | SQL pools, bounded generic repositories, managed transactions, and observability | [API guide](orm/README.md) · [14 runnable demos](../examples/db/README.md) |
+| `db/orm` | SQL pools, bounded generic repositories, managed transactions, and observability | [API guide](orm/README.md) · [14 runnable demos](../examples/db_orm/README.md) |
 | `db/mongodb` | MongoDB clients, named database bindings, repositories, and managed transactions | [Production APIs](mongodb/README.md) · [Runnable examples](../examples/db_mongodb/README.md) |
-| `db/migration` | Versioned SQL migrations using Goose, with filesystem or embedded SQL files | [Package documentation](migration/doc.go) · [Implementation and options](migration/migration.go) |
+| `db/migration` | Versioned SQL migrations using Goose, with filesystem or embedded SQL files | [API guide](migration/README.md) · [Embedded-FS example](#sql-migrations) |
 
 ## SQL backends
 
@@ -66,8 +66,8 @@ import (
     "os"
     "time"
 
-    "github.com/thanhbvha/go-common/db/orm"
-    "github.com/thanhbvha/go-common/db/orm/backend/postgres"
+    "github.com/thanhbvha/go-common/v2/db/orm"
+    "github.com/thanhbvha/go-common/v2/db/orm/backend/postgres"
 )
 
 type Patient struct {
@@ -106,13 +106,13 @@ Use `orm.NewManager()` with `Init`, `Lookup`, and `Add` for named pools. Bind an
 existing repository with `repo.InTransaction(tx)` inside `client.WithTransaction`
 to retain its policy, and pass `tx.Context()` or a child context to its operations.
 The [ORM guide](orm/README.md) covers configuration, transaction errors, and backend
-contracts; the [SQL examples](../examples/db/README.md) exercise each feature.
+contracts; the [SQL examples](../examples/db_orm/README.md) exercise each feature.
 
 To explore without a database server, run from the repository root:
 
 ```sh
-go run ./examples/db -list
-go run ./examples/db -demo all -otel
+go run ./examples/db_orm -list
+go run ./examples/db_orm -demo all -otel
 ```
 
 The demos use in-memory SQLite by default. Network backends require environment
@@ -133,7 +133,7 @@ import (
     "os"
     "time"
 
-    "github.com/thanhbvha/go-common/db/mongodb"
+    "github.com/thanhbvha/go-common/v2/db/mongodb"
 )
 
 type MongoPatient struct {
@@ -180,15 +180,16 @@ package dbexample
 
 import (
     "embed"
+    "context"
 
-    "github.com/thanhbvha/go-common/db/migration"
-    "github.com/thanhbvha/go-common/db/orm"
+    "github.com/thanhbvha/go-common/v2/db/migration"
+    "github.com/thanhbvha/go-common/v2/db/orm"
 )
 
 //go:embed sql/*.sql
 var migrationFS embed.FS
 
-func MigratePostgres(client *orm.Client) error {
+func MigratePostgres(ctx context.Context, client *orm.Client) error {
     pool, err := client.DB().DB()
     if err != nil {
         return err
@@ -202,7 +203,8 @@ func MigratePostgres(client *orm.Client) error {
     if err != nil {
         return err
     }
-    return migrator.Up()
+    _, err = migrator.Up(ctx)
+    return err
 }
 ```
 
@@ -211,11 +213,12 @@ Run migrations as a controlled deployment step before serving traffic, outside
 managed repository transactions. MySQL DDL can implicitly commit. Goose migration
 support does not imply ORM adapter support for every Goose dialect.
 
-The current migration wrapper configures Goose's package-global dialect and base
-filesystem. Avoid concurrent migration managers with different dialects/filesystems
-in one process; use a dedicated migration process or serialize a consistent setup.
-Its methods do not accept contexts, so ORM query/admission timeouts do not bound
-migration execution. Do not log raw migration errors without sanitizing them.
+Each Manager owns an isolated Goose Provider: dialect, filesystem and registry
+never modify process globals. Up/Down/UpTo/DownTo accept contexts and return migration
+results; Status(ctx) returns structured rows. The borrowed pool remains open.
+Run one dedicated deployment migration job per database; the wrapper does not install
+a cross-process locker. A context bounds database operations, while application Go
+migration callbacks must honor it. Do not log raw SQL/driver errors without sanitizing.
 
 ## Operational and security boundaries
 
@@ -253,6 +256,12 @@ reenter lifecycle methods. Close database clients before shutting down their
 application-owned telemetry providers.
 
 - [SQL API, backend contracts, and production guidance](orm/README.md)
-- [SQL demo commands and expected results](../examples/db/README.md)
+- [SQL demo commands and expected results](../examples/db_orm/README.md)
 - [MongoDB production APIs](mongodb/README.md)
 - [MongoDB configuration and runnable examples](../examples/db_mongodb/README.md)
+
+For atomic DB changes followed by reliable broker publication, follow the
+[SQL/MongoDB outbox and consumer idempotency recipes](OUTBOX.md). The library
+supplies a [PostgreSQL/MySQL/MongoDB transactional messaging framework](messaging/README.md)
+with outbox dispatch and inbox handling. MySQL 8.4 uses InnoDB locking reads;
+applications continue to choose retention and business reconciliation policies.

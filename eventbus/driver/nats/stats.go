@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	gonats "github.com/nats-io/nats.go"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 var errStopKVSnapshot = errors.New("nats: stop KV snapshot")
@@ -321,7 +321,7 @@ func (t *natsTransport) walkKVSnapshot(ctx context.Context, topology transport.T
 	if err != nil {
 		return err
 	}
-	defer sub.Unsubscribe()
+	defer func() { _ = sub.Unsubscribe() }()
 	info, err := sub.ConsumerInfo()
 	if err != nil {
 		return err

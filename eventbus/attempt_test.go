@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-json"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"encoding/json"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type attemptDelivery struct {

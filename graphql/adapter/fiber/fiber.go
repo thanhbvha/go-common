@@ -13,7 +13,8 @@ type contextKey struct{}
 
 // Config contains specific configurations for the Fiber Adapter
 type Config struct {
-	// ContextSetup allows injecting additional data from Fiber into the Context (like Request ID, UserID, DataLoaders)
+	// ContextSetup allows injecting additional data from Fiber into the Context (like Request ID, UserID, DataLoaders).
+	// Returning nil fails the request with 500, like graphql.Config.RequestSetup.
 	ContextSetup func(ctx context.Context, c *fiber.Ctx) context.Context
 }
 
@@ -34,6 +35,9 @@ func NewHandler(coreHandler http.Handler, cfg Config) fiber.Handler {
 		newCtx := c.UserContext()
 		if cfg.ContextSetup != nil {
 			newCtx = cfg.ContextSetup(newCtx, c)
+			if newCtx == nil {
+				return fiber.ErrInternalServerError
+			}
 		}
 		// Always preserve UserContext, including deadlines and middleware values.
 		c.Locals(contextKey{}, newCtx)

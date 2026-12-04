@@ -14,4 +14,13 @@ type Post {
 type Query {
   users(first: Int! = 20, offset: Int! = 0): [User!]!
   posts(first: Int! = 20, offset: Int! = 0): [Post!]!
+  "Returns null (not an error) when the user does not exist."
+  user(id: Int!): User
+  "The authenticated caller. UNAUTHENTICATED without a verified identity."
+  me: User
+}
+
+type Mutation {
+  "The author is always the verified caller, never an argument."
+  createPost(title: String!): Post!
 }

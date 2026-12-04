@@ -2,6 +2,7 @@ package echomw
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,21 @@ import (
 
 	"github.com/labstack/echo/v4"
 )
+
+func TestErrorHandlerUnwrapsWrappedHTTPError(t *testing.T) {
+	server := echo.New()
+	server.HTTPErrorHandler = ErrorHandler
+	server.GET("/error", func(echo.Context) error {
+		return fmt.Errorf("auth: %w", echo.ErrUnauthorized)
+	})
+
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/error", nil))
+
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d", recorder.Code)
+	}
+}
 
 func TestErrorHandlerAcceptsNonStringHTTPErrorMessage(t *testing.T) {
 	const secret = "database password is secret"

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 )
 
 const (
@@ -102,6 +102,10 @@ func safeErrorCode(err error) (code string) {
 		return "handler_panic"
 	case safeIs(err, ErrRetryPolicyPanic):
 		return "retry_policy_panic"
+	case safeIs(err, errHandlerAbandoned):
+		return "handler_abandoned"
+	case safeIs(err, errReturnedAfterDeadline):
+		return "handler_returned_after_deadline"
 	case safeIs(err, context.DeadlineExceeded):
 		return "deadline_exceeded"
 	case safeIs(err, context.Canceled):
@@ -109,6 +113,33 @@ func safeErrorCode(err error) (code string) {
 	default:
 		return "handler_error"
 	}
+}
+
+// errReturnedAfterDeadline marks a handler that returned nil after
+// ProcessTimeout expired. It is treated as a timeout (the handler may have been
+// interrupted before finishing) but keeps its own error code.
+var errReturnedAfterDeadline = fmt.Errorf("handler returned after deadline: %w", context.DeadlineExceeded)
+
+// errHandlerAbandoned marks a handler that ignored cancellation until
+// HandlerAbandonGrace expired. The engine stops waiting for it and settles the
+// delivery as a timeout (retry, then DLQ at MaxAttempts) so the driver can free
+// the resource the delivery holds; the goroutine keeps running until it returns.
+var errHandlerAbandoned = fmt.Errorf("handler abandoned after grace period: %w", context.DeadlineExceeded)
+
+// handlerChoseOutcome reports whether err is a typed outcome the handler picked
+// on purpose, which must survive an expired ProcessTimeout.
+func handlerChoseOutcome(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := safeAs[*SkipError](err); ok {
+		return true
+	}
+	if _, ok := safeAs[*PermanentError](err); ok {
+		return true
+	}
+	_, ok := safeAs[*RetryAfterError](err)
+	return ok
 }
 
 func safeErrorInspectable(err error) (ok bool) {

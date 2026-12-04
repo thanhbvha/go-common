@@ -2,12 +2,14 @@
 package echolog
 
 import (
+	"errors"
+	"net/http"
 	"time"
 
 	"github.com/labstack/echo/v4"
-	"github.com/thanhbvha/go-common/internal/httpkit"
-	"github.com/thanhbvha/go-common/logger"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/internal/httpkit"
+	"github.com/thanhbvha/go-common/v2/logger"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
 )
 
 // Middleware creates a custom request logging middleware for Echo
@@ -27,17 +29,22 @@ func Middleware() echo.MiddlewareFunc {
 
 			duration := time.Since(start)
 
-			// Get Request ID from Header or context
-			requestID := c.Request().Header.Get("X-Request-ID")
+			// Prefer the ID validated by RequestIDMiddleware; the raw header is untrusted.
+			requestID, _ := c.Get("request_id").(string)
 			if requestID == "" {
-				if id, ok := c.Get("request_id").(string); ok {
-					requestID = id
-				}
+				requestID = c.Request().Header.Get(httpkit.RequestIDHeader)
 			}
 
-			// Get request & response body safely (Empty by default to save memory)
-			reqBody := []byte{}
-			respBody := []byte{}
+			// Echo's error handler runs after middleware, so the response status is
+			// not set yet when next returns an error. Derive it the way the handler will.
+			status := c.Response().Status
+			if err != nil && !c.Response().Committed {
+				status = http.StatusInternalServerError
+				var he *echo.HTTPError
+				if errors.As(err, &he) {
+					status = he.Code
+				}
+			}
 
 			// Initialize Entry
 			entry := logger.LogEntry{
@@ -45,13 +52,13 @@ func Middleware() echo.MiddlewareFunc {
 				RequestID: requestID,
 				Method:    c.Request().Method,
 				Path:      path,
-				Status:    c.Response().Status,
+				Status:    status,
 				Latency:   duration.String(),
 				IP:        c.RealIP(),
 				ServerIP:  logger.LocalServerIP,
 				UserAgent: c.Request().UserAgent(),
-				Request:   logger.SafeStringBytes(reqBody, 1024),
-				Response:  logger.SafeStringBytes(respBody, 2048),
+				Request:   "",
+				Response:  "",
 			}
 
 			// Log via the core logger library
@@ -71,11 +78,11 @@ func Middleware() echo.MiddlewareFunc {
 func RequestIDMiddleware() echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			requestID := httpkit.RequestID(c.Request().Header.Get("X-Request-ID"))
+			requestID := httpkit.RequestID(c.Request().Header.Get(httpkit.RequestIDHeader))
 
 			c.Set("request_id", requestID)
 			c.SetRequest(c.Request().WithContext(ctxkey.SetRequestID(c.Request().Context(), requestID)))
-			c.Response().Header().Set("X-Request-ID", requestID)
+			c.Response().Header().Set(httpkit.RequestIDHeader, requestID)
 
 			return next(c)
 		}

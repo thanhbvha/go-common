@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goccy/go-json"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"encoding/json"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type hostileError struct{}
@@ -22,7 +22,11 @@ func (panicRetryPolicy) NextBackoff(int) time.Duration { panic("must recover ret
 
 type nilPanicRetryPolicy struct{}
 
-func (nilPanicRetryPolicy) NextBackoff(int) time.Duration { panic(nil) }
+func (nilPanicRetryPolicy) NextBackoff(int) time.Duration {
+	// Intentionally exercise recovery from panic(nil).
+	//noinspection GoPanicNil
+	panic(nil)
+}
 
 type fixedRetryPolicy time.Duration
 

@@ -5,15 +5,17 @@ package nats
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	gonats "github.com/nats-io/nats.go"
-	buscontract "github.com/thanhbvha/go-common/eventbus/contracttest"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	transportcontract "github.com/thanhbvha/go-common/eventbus/transport/contracttest"
+	buscontract "github.com/thanhbvha/go-common/v2/eventbus/contracttest"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	transportcontract "github.com/thanhbvha/go-common/v2/eventbus/transport/contracttest"
 )
 
 func TestNATSTransportContract(t *testing.T) {
@@ -164,6 +166,34 @@ func TestNATSDelayDisabledTaskOmitsKVAndSweeper(t *testing.T) {
 func TestNATSBusContract(t *testing.T) {
 	s, js := provisioningJetStream(t)
 	defer s.Shutdown()
+	runNATSBusContract(t, js, "nats_bus_contract")
+}
+
+// The Bus-level suite against a real nats-server. TestNATSBusContract runs it
+// on the embedded server, which shares the Go process and its scheduler.
+func TestNATSLiveBusContractIntegration(t *testing.T) {
+	url := os.Getenv("EVENTBUS_NATS_URL")
+	if url == "" {
+		t.Skip("set EVENTBUS_NATS_URL to run the Bus contract on a real NATS server")
+	}
+	nc, err := gonats.Connect(url)
+	if err != nil {
+		if os.Getenv("EVENTBUS_INTEGRATION_REQUIRED") == "1" {
+			t.Fatalf("required NATS fixture unavailable: %v", err)
+		}
+		t.Skipf("NATS unavailable: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A unique namespace keeps reruns and parallel packages off each other's streams.
+	runNATSBusContract(t, js, fmt.Sprintf("nats_live_bus_%d", time.Now().UnixNano()))
+}
+
+func runNATSBusContract(t *testing.T, js gonats.JetStreamContext, namespace string) {
+	t.Helper()
 	buscontract.Run(t, buscontract.Harness{
 		New: func(t *testing.T) transport.Transport {
 			backend := New(js).(*natsTransport)
@@ -172,9 +202,13 @@ func TestNATSBusContract(t *testing.T) {
 		},
 		Topology: func(name string, kind transport.TopologyKind) transport.Topology {
 			name = strings.NewReplacer("/", "_", " ", "_").Replace(name)
-			return transport.Topology{Namespace: "nats_bus_contract", JobType: name, Kind: kind, Options: map[string]any{
+			topo := transport.Topology{Namespace: namespace, JobType: name, Kind: kind, Options: map[string]any{
 				"nats.ack_wait": 100 * time.Millisecond, "nats.delay_batch_size": 1,
 			}}
+			if kind == transport.EventTopology {
+				WithEventLayoutTargeted()(&topo)
+			}
+			return topo
 		},
 		DispatchDue: func(ctx context.Context, tr transport.Transport, topo transport.Topology, now time.Time) (int64, error) {
 			backend := tr.(*natsContractTransport).natsTransport
@@ -189,6 +223,7 @@ func TestNATSBusContract(t *testing.T) {
 			time.Sleep(150 * time.Millisecond)
 		},
 		DurableRedelivery:        true,
+		SharedBroker:             true,
 		RepeatedReconnect:        true,
 		ReconnectSessionLifetime: 25 * time.Millisecond,
 		ReceiveWithin:            5 * time.Second,

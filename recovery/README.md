@@ -2,7 +2,7 @@
 
 `recovery` converts a panic into a bounded, structured report without depending
 on an HTTP framework, logger implementation, or transport. Framework adapters
-for Fiber, Gin, and Echo live under `web/middleware`.
+for net/http, Fiber, Gin, and Echo live under `web/middleware`.
 
 Use panic recovery at process boundaries such as HTTP handlers, RPC handlers,
 queue workers, and application-created goroutines. It is a last-resort safety
@@ -34,7 +34,6 @@ func runWorker(ctx context.Context, jobID string) {
 		logger.ErrorWithContext(ctx, "worker panic recovered",
 			slog.String("job_id", jobID),
 			slog.String("panic_type", report.Type),
-			slog.String("panic_message", report.Message),
 			slog.String("file", report.Origin.File),
 			slog.Int("line", report.Origin.Line),
 			slog.String("function", report.Origin.Function),
@@ -57,8 +56,8 @@ defer recovery.Catch(nil)
 
 Install request ID and access logging outside recovery, then place recovery
 before telemetry, authentication, rate limiting, and routes that it must
-protect. The adapters log the server-side report synchronously and return only
-a generic HTTP 500 body:
+protect. The adapters log the panic type, bounded message, origin and stack
+synchronously, and return only a generic HTTP 500 body:
 
 ```json
 {
@@ -70,6 +69,23 @@ a generic HTTP 500 body:
 ```
 
 The panic message, stack, source file, and line are never returned to the client.
+They do reach the server log, so keep secrets out of panic values.
+
+### net/http
+
+```go
+handler := nethttplog.RequestIDMiddleware(
+	nethttplog.Middleware(nethttpmw.Recover(mux)),
+)
+```
+
+`nethttpmw.Recover` also handles `http.ErrAbortHandler`, which
+`httputil.ReverseProxy` panics with on purpose. It re-panics that value without
+logging it. If a panic occurs after the response was already committed, it logs
+the panic and then panics with `http.ErrAbortHandler`, so `http.Server` drops the
+connection and the client sees an aborted response rather than a truncated one
+that looks complete. The Fiber, Gin and Echo adapters have no equivalent: they
+write the generic 500 when the response is not yet written, and otherwise only log.
 
 ### Fiber
 

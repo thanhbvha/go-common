@@ -7,7 +7,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type lifecycleTransport struct {
@@ -90,7 +90,7 @@ func lifecycleBus(t *testing.T, backend *lifecycleTransport) Bus {
 	return b
 }
 
-// DS-70: no consumer runs before every topology is provisioned, and a failure
+// No consumer runs before every topology is provisioned, and a failure
 // or canceled startup leaves a retryable bus, including after partial success.
 func TestStartProvisionFailureIsRetryable(t *testing.T) {
 	for _, kind := range []TopologyKind{TaskTopology, EventTopology} {

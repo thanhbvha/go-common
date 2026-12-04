@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 // Harness adapts a transport to the shared contract suite.
@@ -656,7 +656,7 @@ func Run(t *testing.T, h Harness) {
 
 	t.Run("dedupe_scope_expiry_release", func(t *testing.T) {
 		tr := h.New(t)
-		deduper, ok := tr.(transport.TopologyDeduper)
+		deduper, ok := tr.(transport.PublicationDeduperWithResult)
 		if !ok {
 			t.Skip("transport does not advertise deduplication")
 		}
@@ -674,31 +674,42 @@ func Run(t *testing.T, h Harness) {
 			mustEnsure(t, ctx, tr, topo)
 		}
 		const ttl = 50 * time.Millisecond
-		for _, topo := range topologies {
-			if acquired, err := deduper.ReserveTopology(ctx, topo, "key", ttl); err != nil || !acquired {
-				t.Fatalf("initial reserve = %v, %v", acquired, err)
+		begin := func(topo transport.Topology, owner string) transport.DedupeReservationState {
+			t.Helper()
+			reservation, err := deduper.BeginPublicationWithResult(ctx, topo, "key", owner, ttl)
+			if err != nil {
+				t.Fatalf("begin %s = %v", owner, err)
 			}
-			if acquired, err := deduper.ReserveTopology(ctx, topo, "key", ttl); err != nil || acquired {
-				t.Fatalf("duplicate reserve = %v, %v", acquired, err)
+			return reservation.State
+		}
+		for index, topo := range topologies {
+			if state := begin(topo, fmt.Sprintf("owner-%d-a", index)); state != transport.DedupeReservationAcquired {
+				t.Fatalf("initial begin = %d", state)
+			}
+			if state := begin(topo, fmt.Sprintf("owner-%d-b", index)); state == transport.DedupeReservationAcquired {
+				t.Fatalf("duplicate begin acquired a second reservation")
 			}
 		}
-		if err := deduper.ReleaseTopology(ctx, first, "key"); err != nil {
+		if err := deduper.AbortPublication(ctx, first, "key", "owner-0-a"); err != nil {
 			t.Fatal(err)
 		}
-		if acquired, err := deduper.ReserveTopology(ctx, first, "key", ttl); err != nil || !acquired {
-			t.Fatalf("reserve after release = %v, %v", acquired, err)
+		if state := begin(first, "owner-0-c"); state != transport.DedupeReservationAcquired {
+			t.Fatalf("begin after abort = %d", state)
+		}
+		if state := begin(second, "owner-1-c"); state == transport.DedupeReservationAcquired {
+			t.Fatal("abort affected another topology")
 		}
 		h.ExpireDedupe(t, ttl)
-		for _, topo := range topologies {
-			if acquired, err := deduper.ReserveTopology(ctx, topo, "key", ttl); err != nil || !acquired {
-				t.Fatalf("reserve after expiry = %v, %v", acquired, err)
+		for index, topo := range topologies {
+			if state := begin(topo, fmt.Sprintf("owner-%d-d", index)); state != transport.DedupeReservationAcquired {
+				t.Fatalf("begin after expiry = %d", state)
 			}
 		}
 	})
 
 	t.Run("publication_deduper_state", func(t *testing.T) {
 		tr := h.New(t)
-		deduper, ok := tr.(transport.PublicationDeduper)
+		deduper, ok := tr.(transport.PublicationDeduperWithResult)
 		if !ok {
 			t.Skip("transport does not advertise publication deduplication")
 		}
@@ -706,13 +717,19 @@ func Run(t *testing.T, h Harness) {
 		topo := h.Topology(t.Name(), transport.TaskTopology)
 		mustEnsure(t, ctx, tr, topo)
 		const ttl = time.Minute
-		state, err := deduper.BeginPublication(ctx, topo, "abort", "owner-1", ttl)
-		if err != nil || state != transport.DedupeReservationAcquired {
-			t.Fatalf("initial begin = %d, %v", state, err)
+		begin := func(key, owner string) transport.PublicationReservation {
+			t.Helper()
+			reservation, err := deduper.BeginPublicationWithResult(ctx, topo, key, owner, ttl)
+			if err != nil {
+				t.Fatalf("begin %s = %v", owner, err)
+			}
+			return reservation
 		}
-		state, err = deduper.BeginPublication(ctx, topo, "abort", "owner-2", ttl)
-		if err != nil || state != transport.DedupeReservationPending {
-			t.Fatalf("pending begin = %d, %v", state, err)
+		if got := begin("abort", "owner-1"); got.State != transport.DedupeReservationAcquired {
+			t.Fatalf("initial begin = %+v", got)
+		}
+		if got := begin("abort", "owner-2"); got.State != transport.DedupeReservationPending {
+			t.Fatalf("pending begin = %+v", got)
 		}
 		if err := deduper.AbortPublication(ctx, topo, "abort", "owner-2"); !errors.Is(err, transport.ErrDedupeAmbiguous) {
 			t.Fatalf("wrong-owner abort = %v", err)
@@ -720,13 +737,11 @@ func Run(t *testing.T, h Harness) {
 		if err := deduper.AbortPublication(ctx, topo, "abort", "owner-1"); err != nil {
 			t.Fatal(err)
 		}
-		state, err = deduper.BeginPublication(ctx, topo, "abort", "owner-3", ttl)
-		if err != nil || state != transport.DedupeReservationAcquired {
-			t.Fatalf("begin after abort = %d, %v", state, err)
+		if got := begin("abort", "owner-3"); got.State != transport.DedupeReservationAcquired {
+			t.Fatalf("begin after abort = %+v", got)
 		}
-		state, err = deduper.BeginPublication(ctx, topo, "confirm", "owner-4", ttl)
-		if err != nil || state != transport.DedupeReservationAcquired {
-			t.Fatalf("confirm begin = %d, %v", state, err)
+		if got := begin("confirm", "owner-4"); got.State != transport.DedupeReservationAcquired {
+			t.Fatalf("confirm begin = %+v", got)
 		}
 		if err := deduper.ConfirmPublication(ctx, topo, "confirm", "owner-5"); !errors.Is(err, transport.ErrDedupeAmbiguous) {
 			t.Fatalf("wrong-owner confirm = %v", err)
@@ -734,9 +749,8 @@ func Run(t *testing.T, h Harness) {
 		if err := deduper.ConfirmPublication(ctx, topo, "confirm", "owner-4"); err != nil {
 			t.Fatal(err)
 		}
-		state, err = deduper.BeginPublication(ctx, topo, "confirm", "owner-6", ttl)
-		if err != nil || state != transport.DedupeReservationPublished {
-			t.Fatalf("published begin = %d, %v", state, err)
+		if got := begin("confirm", "owner-6"); got.State != transport.DedupeReservationPublished || got.MessageID != "owner-4" {
+			t.Fatalf("published begin = %+v, want original owner-4", got)
 		}
 	})
 

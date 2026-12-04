@@ -20,7 +20,7 @@ func Closer(name string, closer io.Closer) Component {
 	return Component{
 		Name: name,
 		Stop: func(context.Context) error {
-			if closer == nil {
+			if isNil(closer) {
 				return nil
 			}
 			return closer.Close()

@@ -1,46 +1,24 @@
-# WebSocket refactor measurements
+# WebSocket measurements
 
-The implemented [registry fast paths and fresh A/B comparison](benchmarks/redis-fastpaths-ab-20261030.md)
-cover all 112 lookup/Register/Renew cases before and after optimization. Targeted
-lookup and live-session replacement avoid whole-hash scans; renewal and the Redis
-record format retain their existing contracts.
+Core microbenchmarks, a broker sampling run, and how to reproduce them. All
+numbers come from a development workstation with `GOMAXPROCS=4`; they are
+baselines for your own measurements, not capacity guarantees.
 
-The separate [Redis registry cardinality benchmark](benchmarks/redis-registry-20261030.md)
-measures Register/Resolve with 1, 10, 100 and 1,000 sessions per user on a disposable
-Redis 7.4.11 instance. It includes per-call percentiles, server EVAL service time,
-parallel callers, expired-record pruning and raw output for all 204 measured runs.
-The follow-up [Register/Renew workload benchmark](benchmarks/redis-register-renew-20261030.md)
-adds single-session and batched renewal, generation churn, fixed operation mixes,
-and saturated concurrent registration/batch renewal, with 132 measured runs.
+## Core microbenchmarks
 
-Measured locally on 2026-10-30 using Go 1.26.3, Linux amd64, Intel i7-12700F.
-Baseline: commit `b75269c`, exported to a temporary directory. Both revisions use
-`GOMAXPROCS=4`; five runs, 10,000 iterations per run. Values below are medians.
-The benchmark suite and live processes ran separately to avoid load interference.
+Five runs of 10,000 iterations; values are medians.
 
-## Comparable microbenchmarks
+| Benchmark | ns/op | B/op | allocs/op |
+|---|---:|---:|---:|
+| BenchmarkConnectionSend | 62.77 | 48 | 1 |
+| BenchmarkDataStructureMemory | 905.7 | 7657 | 11 |
 
-| Benchmark | Before ns/op | After ns/op | Before B/op | After B/op | Before allocs/op | After allocs/op |
-|---|---:|---:|---:|---:|---:|---:|
-| BenchmarkConnectionSend | 65.17 | 62.77 | 48 | 48 | 1 | 1 |
-| BenchmarkDataStructureMemory | 1547 | 905.7 | 8245 | 7657 | 18 | 11 |
+Connections share their shard's immutable config. These figures exclude socket
+buffers, TLS, kernel resources, registry metadata and active handler work.
 
-The connection-construction benchmark allocates about 7.1% fewer bytes and drops
-from 18 to 11 allocations. Connections share their shard's immutable config;
-configuration normalization is no longer repeated per connection. These figures
-exclude real socket buffers, TLS, kernel resources, registry metadata and active
-handler work. Send allocation count is unchanged; small timing differences are
-not evidence of a production throughput improvement.
+## Fan-out harness
 
-Event-dispatch timing is not compared: the old harness busy-spins while waiting,
-whereas the corrected harness yields. Old fan-out timing is also not comparable:
-its consumers could be disconnected under overload, silently changing audience.
-
-## Corrected fan-out harness
-
-Each iteration verifies and drains every recipient. It includes queue drain,
-keeps the audience fixed, and cleans up connections/executors. Five runs of
-1,000 iterations, with `GOMAXPROCS=4`:
+Each iteration verifies and drains every recipient, keeps the audience fixed, and cleans up connections and executors. Five runs of 1,000 iterations:
 
 | Benchmark | Recipients | Median ns/op | B/op | allocs/op |
 |---|---:|---:|---:|---:|
@@ -50,40 +28,28 @@ keeps the audience fixed, and cleans up connections/executors. Five runs of
 
 ## Real broker enqueue sampling
 
-A two-gateway example test used real Redis and an embedded real NATS JetStream
-server, separate worker/router roles, real WebSocket clients, and 100 direct
-routing samples to a connected user. One local smoke run (no race detector):
+A two-gateway example test used real Redis, an embedded NATS JetStream server, separate worker/router roles, real WebSocket clients and 100 direct routing samples to a connected user. One local smoke run, without the race detector:
 
 | Targeted transport | p95 | p99 | Samples/second |
 |---|---:|---:|---:|
 | Redis Pub/Sub + registry | 243.673 µs | 265.752 µs | 7,862.6 |
 | NATS Core + Redis registry | 529.206 µs | 675.430 µs | 5,538.8 |
 
-These are smoke measurements, not a broker ranking or capacity claim. They use
-one serial producer, two small clients, no TLS, local broker processes, and
-include registry lookup plus gateway enqueue acknowledgement. The sampling
-path excludes business-task persistence and client-receipt acknowledgement.
-Rerun with production-like payloads, concurrency, slow consumers, TLS, node
-count and reconnect churn before sizing a deployment.
+These are smoke measurements, not a broker ranking or capacity claim: one serial producer, two small clients, no TLS, local broker processes, and each sample includes registry lookup plus gateway enqueue acknowledgement but excludes business-task persistence and client receipt. Rerun with production-like payloads, concurrency, slow consumers, TLS, node count and reconnect churn before sizing a deployment.
 
-The contract suite verifies that user delivery contacts only nodes holding
-sessions. Rooms fan out once per hosting node and return compact recipient
-counts, so broker result size does not grow with room population. Redis session
-and room lease refreshes use pipelines of at most 256 operations; destination
-fan-out has at most 32 workers and transport has at most 1,024 pending requests.
-Manager stats expose inbound/executor queue-wait buckets as `eventQueueLatency`.
+The contract suite verifies that user delivery contacts only nodes holding sessions. Rooms fan out once per hosting node and return compact recipient counts, so broker result size does not grow with room population. Redis session and room lease refreshes use pipelines of at most 256 operations; destination fan-out has at most 32 workers and the transport at most 1,024 pending requests. Manager stats expose inbound and executor queue-wait buckets as `eventQueueLatency`.
 
 ## Reproduce
 
 ```bash
 GOMAXPROCS=4 go test -run '^$' -bench '^(BenchmarkConnectionSend|BenchmarkDataStructureMemory)$' -benchmem -benchtime=10000x -count=5 ./websocket/core
 GOMAXPROCS=4 go test -run '^$' -bench '^(BenchmarkSendToRoom|BenchmarkBroadcast100|BenchmarkBroadcast1000)$' -benchmem -benchtime=1000x -count=5 ./websocket/core
+go test -run '^$' -bench '^BenchmarkGatewayDelivery$' -benchmem -benchtime=500ms -count=3 -cpu=4 ./websocket/routing
 go test -tags=integration -count=1 -v ./examples/websocket/cluster
 ```
 
-For CPU/heap profiles, add `-cpuprofile /tmp/ws-cpu.pprof
--memprofile /tmp/ws-heap.pprof -o /tmp/ws-core.test` to a focused benchmark run;
-inspect using `go tool pprof`. For sustained socket load, use
-`examples/websocket/loadtest`; for enqueue sampling use the cluster example's
-`-role load`. Keep connection count, recipients, drop count, goroutine count,
-RSS, payload size, broker traffic and queue occupancy alongside latency.
+Redis registry benchmarks live in `websocket/routing/redis/*_benchmark_test.go`
+and need a disposable Redis. For a Linux/TLS soak with Redis outages, run
+`python examples/websocket/soak/run.py all` (Docker only).
+
+For CPU and heap profiles, add `-cpuprofile /tmp/ws-cpu.pprof -memprofile /tmp/ws-heap.pprof -o /tmp/ws-core.test` to a focused benchmark run and inspect with `go tool pprof`. For sustained socket load use `examples/websocket/loadtest`; for enqueue sampling use the cluster example's `-role load`. Record connection count, recipients, drop count, goroutine count, RSS, payload size, broker traffic and queue occupancy alongside latency.

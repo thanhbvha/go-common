@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/thanhbvha/go-common/xerrors"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 )
 
 func main() {
@@ -24,7 +24,9 @@ func main() {
 func RunStandardErrorExample() {
 	fmt.Println("\n--- 1. Standard Error Handling ---")
 
-	// Simulate an authentication failure
+	// Simulate an authentication failure. Predefined errors are shared values:
+	// never modify them, and expect no useful stack (it was captured at init).
+	// Use xerrors.New or xerrors.Wrap when the call site matters.
 	err := xerrors.ErrUnauthorized
 
 	logError(err)
@@ -39,9 +41,8 @@ func RunWrappedErrorExample() {
 	// Simulate an underlying driver error (e.g., from Postgres or Redis)
 	dbErr := goErrors.New("connection reset by peer: timeout 30s")
 
-	// CRITICAL: Always use xerrors.Wrap() for system/3rd-party errors.
-	// This preserves the original error stack trace for debugging while returning
-	// a safe, sanitized "DB_CONNECTION_FAILED" message to the external API client.
+	// Wrap system/third-party errors: the cause stays available for debugging, while
+	// the API client receives only the safe "DB_CONNECTION_FAILED" response.
 	err := xerrors.Wrap(dbErr, "DB_CONNECTION_FAILED", "Could not connect to the database", xerrors.StatusInternalServerError)
 
 	logError(err)
@@ -53,15 +54,15 @@ func RunWrappedErrorExample() {
 func RunErrorCheckingExample() {
 	fmt.Println("\n--- 3. Error Type Checking (Is / As) ---")
 
-	// Simulate returning a NOT FOUND error
-	err := xerrors.ErrNotFound
+	// Wrap a driver error with the NOT_FOUND code.
+	cause := goErrors.New("sql: no rows in result set")
+	err := xerrors.Wrap(cause, "NOT_FOUND", "The user does not exist", xerrors.StatusNotFound)
 
-	// Use xerrors.Is to check if it matches a specific error
-	if xerrors.Is(err, xerrors.ErrNotFound) {
-		fmt.Println("Check successful: The error is a NotFound error!")
-	} else {
-		fmt.Println("Check failed: The error is NOT a NotFound error!")
-	}
+	// Predefined errors match by Code, so this wrapped error matches ErrNotFound
+	// even though it is a different value. The original cause stays reachable.
+	fmt.Println("matches ErrNotFound:", xerrors.Is(err, xerrors.ErrNotFound))
+	fmt.Println("matches the cause:  ", xerrors.Is(err, cause))
+	fmt.Println("matches ErrConflict:", xerrors.Is(err, xerrors.ErrConflict))
 }
 
 // =====================================================================
@@ -117,4 +118,11 @@ func RunStackTraceAndFieldsExample() {
 	// Extract and print stack trace
 	stack := xerrors.StackTraceString(err)
 	fmt.Printf("Stack Trace:%s\n", stack)
+
+	// WrapWithFields keeps the cause and adds fields. Fields are for logs only;
+	// the web error mapper never sends them to the client.
+	wrapped := xerrors.WrapWithFields(goErrors.New("deadlock detected"), "ORDER_SAVE_FAILED",
+		"Could not save the order", xerrors.StatusInternalServerError, map[string]any{"order_id": 42})
+	logError(wrapped)
+	fmt.Printf("Wrapped Fields: %+v\n", xerrors.GetFields(wrapped))
 }

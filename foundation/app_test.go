@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/health"
+	"github.com/thanhbvha/go-common/v2/health"
 )
 
 func TestNewValidatesConfigAndOptions(t *testing.T) {
@@ -562,11 +563,80 @@ func TestHelpers(t *testing.T) {
 	}
 }
 
+func TestCloserIgnoresTypedNil(t *testing.T) {
+	var nilCloser *testCloser
+	if err := Closer("nil", nilCloser).Stop(t.Context()); err != nil {
+		t.Fatalf("typed-nil closer should be a no-op, got %v", err)
+	}
+}
+
+func TestSharedHealthCheckerReturnsError(t *testing.T) {
+	checker := health.New()
+	if _, err := New(Config{Name: "one"}, WithoutSignals(), WithHealthChecker(checker)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Name: "two"}, WithoutSignals(), WithHealthChecker(checker)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for reused checker, got %v", err)
+	}
+}
+
 type testCloser struct{ closed bool }
 
-func (c *testCloser) Close() error { c.closed = true; return nil }
+func (c *testCloser) Close() error {
+	if c == nil {
+		panic("nil receiver")
+	}
+	c.closed = true
+	return nil
+}
 
 var _ io.Closer = (*testCloser)(nil)
+
+func TestComponentLifecycleIsLogged(t *testing.T) {
+	logger := &recordLogger{}
+	app, err := New(Config{Name: "app"}, WithLogger(logger), WithoutSignals())
+	if err != nil {
+		t.Fatal(err)
+	}
+	noop := func(context.Context) error { return nil }
+	if err := app.Register(Resource("db", noop, noop)); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Register(Worker("worker", waitForCancellation)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := runAsync(app, ctx)
+	waitForState(t, app, StateRunning)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	logger.mu.Lock()
+	defer logger.mu.Unlock()
+	for _, want := range []string{"component started:db", "component stopped:db"} {
+		if !slices.Contains(logger.lines, want) {
+			t.Fatalf("missing %q in %v", want, logger.lines)
+		}
+	}
+}
+
+type recordLogger struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *recordLogger) Info(msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := 0; i+1 < len(args); i += 2 {
+		if args[i] == "component" {
+			msg += ":" + args[i+1].(string)
+		}
+	}
+	l.lines = append(l.lines, msg)
+}
+func (l *recordLogger) Error(string, ...any) {}
 
 type panicLogger struct{}
 

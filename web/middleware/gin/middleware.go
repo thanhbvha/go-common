@@ -6,10 +6,10 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	panicrecovery "github.com/thanhbvha/go-common/recovery"
-	"github.com/thanhbvha/go-common/telemetry"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/web/middleware/internal/recoveryhttp"
+	panicrecovery "github.com/thanhbvha/go-common/v2/recovery"
+	"github.com/thanhbvha/go-common/v2/telemetry"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/web/middleware/internal/recoveryhttp"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -37,7 +37,7 @@ func Recover() gin.HandlerFunc {
 func Telemetry(operationName string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		parentCtx := telemetry.ExtractHTTPHeaders(c.Request.Context(), c.Request.Header)
-		ctx, span := telemetry.StartServerSpan(parentCtx, operationName+" "+c.Request.URL.Path)
+		ctx, span := telemetry.StartServerSpan(parentCtx, operationName)
 		completed := false
 		defer func() {
 			if !completed {
@@ -47,32 +47,37 @@ func Telemetry(operationName string) gin.HandlerFunc {
 			span.End()
 		}()
 
-		attrs := []attribute.KeyValue{
-			attribute.String("http.method", c.Request.Method),
-			attribute.String("http.url", c.Request.URL.String()),
-			attribute.String("http.client_ip", c.ClientIP()),
-		}
-
-		if reqID, ok := ctxkey.GetRequestID(ctx); ok {
-			attrs = append(attrs, attribute.String("http.request_id", reqID))
-		} else if reqID, exists := c.Get("request_id"); exists {
-			if str, ok := reqID.(string); ok {
-				attrs = append(attrs, attribute.String("http.request_id", str))
+		// Unsampled spans drop attributes; skip building them.
+		if span.IsRecording() {
+			attrs := []attribute.KeyValue{
+				attribute.String("http.method", c.Request.Method),
 			}
-		}
 
-		telemetry.SetAttributes(span, attrs...)
+			if reqID, ok := ctxkey.GetRequestID(ctx); ok {
+				attrs = append(attrs, attribute.String("http.request_id", reqID))
+			} else if reqID, exists := c.Get("request_id"); exists {
+				if str, ok := reqID.(string); ok {
+					attrs = append(attrs, attribute.String("http.request_id", str))
+				}
+			}
+
+			telemetry.SetAttributes(span, attrs...)
+		}
 
 		c.Request = c.Request.WithContext(ctx)
 
 		c.Next()
 		completed = true
+		if route := c.FullPath(); route != "" {
+			span.SetName(operationName + " " + route)
+			span.SetAttributes(attribute.String("http.route", route))
+		}
 
 		statusCode := c.Writer.Status()
 		telemetry.SetAttributes(span, attribute.Int("http.status_code", statusCode))
 
 		if len(c.Errors) > 0 {
-			telemetry.RecordError(span, c.Errors.Last())
+			recoveryhttp.RecordSpanError(span, c.Errors.Last().Err, "HTTP request failed")
 		} else if statusCode >= 500 {
 			telemetry.RecordError(span, errors.New(http.StatusText(statusCode)))
 		}

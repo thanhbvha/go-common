@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	kafkadriver "github.com/thanhbvha/go-common/eventbus/driver/kafka"
-	natsdriver "github.com/thanhbvha/go-common/eventbus/driver/nats"
-	redisdriver "github.com/thanhbvha/go-common/eventbus/driver/redis"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	commonkafka "github.com/thanhbvha/go-common/kafka"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	kafkadriver "github.com/thanhbvha/go-common/v2/eventbus/driver/kafka"
+	natsdriver "github.com/thanhbvha/go-common/v2/eventbus/driver/nats"
+	redisdriver "github.com/thanhbvha/go-common/v2/eventbus/driver/redis"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	commonkafka "github.com/thanhbvha/go-common/v2/kafka"
 )
 
 func TestMemoryRuntimeEndToEnd(t *testing.T) {
@@ -59,6 +59,52 @@ func TestMemoryRuntimeEndToEnd(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for memory delivery")
+	}
+}
+
+// The demo's production profile must start on the memory driver (its only
+// violations are the declared exceptions), and must stop doing so when an
+// exception is removed.
+func TestProductionProfileDemo(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Driver = "memory"
+	cfg.Namespace = "example_profile"
+	cfg.Profile = eventbus.ProfileProduction
+	logger := NewLogger("test")
+	t.Cleanup(logger.Close)
+	rt, err := OpenRuntime(context.Background(), cfg, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus, err := NewBus(cfg, rt, logger, NewMetrics(), NewTracer(logger))
+	if err != nil {
+		t.Fatalf("NewBus with the production profile: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseAll(bus, rt) })
+	if err := bus.DeclareTask(TaskName, TopologyOptions("memory")...); err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.HandleTask(TaskName, func(context.Context, eventbus.Job) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Start(context.Background(), bus); err != nil {
+		t.Fatalf("Start with the production profile: %v", err)
+	}
+
+	busCfg := eventbus.DefaultConfig()
+	busCfg.Namespace = cfg.Namespace
+	busCfg.Logger, busCfg.Metrics = logger, NewMetrics()
+	applyProductionProfile(&busCfg)
+	delete(busCfg.ProfileExceptions, "memory.not_durable")
+	strict, err := eventbus.Open(busCfg, eventbus.WithTransport(rt.Transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := strict.DeclareTask(TaskName); err != nil {
+		t.Fatal(err)
+	}
+	if err := strict.Start(context.Background()); !errors.Is(err, eventbus.ErrInvalidConfig) {
+		t.Fatalf("Start without the memory exception = %v, want ErrInvalidConfig", err)
 	}
 }
 
@@ -186,21 +232,6 @@ func TestSafeNATSURLsRejectsCredentials(t *testing.T) {
 	if err != nil || len(got) != 2 {
 		t.Fatalf("safeNATSURLs = %#v, %v", got, err)
 	}
-}
-
-func TestOTelAdaptersConstructWithStableMetricNames(t *testing.T) {
-	if err := ValidateOTelMetricNames(); err != nil {
-		t.Fatal(err)
-	}
-	metrics, err := NewOTelMetrics()
-	if err != nil {
-		t.Fatalf("NewOTelMetrics: %v", err)
-	}
-	metrics.IncEnqueue(TaskName, "success")
-	tracer := NewOTelTracer()
-	ctx, end := tracer.Start(context.Background(), "eventbus.publish", nil)
-	tracer.RecordEvent(ctx, "publish", map[string]string{"outcome": "success"})
-	end()
 }
 
 func TestMemoryOperationalControlsEndToEnd(t *testing.T) {

@@ -1,60 +1,46 @@
-# WebSocket Examples
+# WebSocket examples
 
-This directory is a complete runnable reference for the current WebSocket module. It demonstrates explicit manager construction, structured identities, event registration, authorization, room membership, user notifications, cluster fan-out, Redis or NATS routing, protected operational endpoints, graceful shutdown, and a protocol-aware command-line client.
+Runnable programs for the `websocket` module. All tokens, addresses and identities here are local demonstration values; do not reuse them outside local testing.
 
-This document is intentionally explicit and structured so developers, automation, and MCP-based tools can identify entry points, commands, event schemas, and expected behavior without inferring hidden setup.
+| Program | Needs a broker | Shows |
+|---|---|---|
+| [`v2`](v2/README.md) | Redis (NATS optional) | Complete v2 reference: trusted identities, Redis/NATS delivery, EventBus round trip, admin notifications, bounded shutdown |
+| [`cluster`](cluster/README.md) | Redis + EventBus broker | Gateway, worker, router and publisher as separate processes; Kafka EventBus |
+| `.` (this guide) | Redis (NATS optional) | The same server on net/http, Gin, Echo or Fiber, with a protocol-aware client |
+| `client` | — | Interactive, scripted and single-message WebSocket client |
+| `loadtest` | — | Concurrent load and scenario generator |
+| `soak` | Docker | Linux/TLS soak harness (`soak/run.py`) |
 
-## Directory Map
+For the current tenant-scoped Gateway/Router APIs start with [`v2`](v2/README.md). The rest of this guide covers the adapter example in this directory.
 
 ```text
 examples/websocket/
-├── main.go              server example for net/http, Gin, Echo, and Fiber
-├── config.yaml          shared runnable server/client/loadtest configuration
-├── .env                 equivalent flat dotenv configuration
-├── README.md            this guide
-├── internal/
-│   └── exampleconfig/   shared strongly typed config loader
-├── client/
-│   └── main.go          interactive and scripted WebSocket client
-└── loadtest/
-    └── main.go          concurrent load and scenario generator
+├── main.go            server for net/http, Gin, Echo and Fiber
+├── config.yaml        shared server/client/loadtest configuration
+├── config.loadtest.yaml  limits raised for a local 1,000-socket load test
+├── .env               the same configuration in flat dotenv form
+├── client/            interactive and scripted client
+├── loadtest/          load generator
+├── v2/  cluster/  soak/
+└── internal/exampleconfig/   shared typed config loader
 ```
 
-## What the Server Demonstrates
+## What the server demonstrates
 
-`main.go` uses the recommended production-style APIs:
+`main.go` builds everything explicitly and never uses global manager discovery or `core.RegisterHandler`:
 
-- `core.NewManagerWithConfig` rather than global manager discovery.
-- A manager-owned `core.EventRegistry`.
-- A custom `core.Authorizer`.
-- A manager-scoped `core.AtomicObserver`.
+- `core.NewManagerWithConfig` with a manager-owned `core.EventRegistry`, a custom `core.Authorizer` and a manager-scoped `core.AtomicObserver`.
 - Structured `core.Identity` authentication in every HTTP adapter.
-- Explicit per-user, per-account, and per-tenant quotas.
-- Bounded queues, rate limits, event execution, and handler supervision.
-- Standalone, Redis Pub/Sub, or NATS broker selection.
-- Correct pub/sub ownership during shutdown.
+- Per-user, per-account and per-tenant quotas; bounded queues, rate limits and handler supervision.
+- Redis or NATS targeted delivery, with Redis as the session registry, and `ValidateProduction` before the manager is created.
 - Protected `/admin/stats` and `/admin/shard` endpoints.
-- HTTP shutdown before WebSocket manager shutdown.
+- HTTP shutdown, then WebSocket manager shutdown, each with a fresh 15-second deadline.
 
-The example does not call `core.GetGlobalManager`, `core.RegisterHandler`, or `pubsub.SetGlobalManager`.
+Requirements: Go as declared in `go.mod`, and a reachable Redis (add NATS for `-broker=nats`).
 
-## Requirements
+## Configuration
 
-- Go version supported by this repository.
-- Optional Redis when using `-broker=redis`.
-- Optional NATS when using `-broker=nats`.
-
-The checked-in `examples/websocket/config.yaml` contains local demonstration tokens and is immediately runnable. Do not reuse those credentials outside local testing.
-
-## Configuration Loading
-
-The server, client, and load generator all use the repository's `config` module and the same strongly typed schema. The default file is:
-
-```text
-examples/websocket/config.yaml
-```
-
-Load the dotenv example instead:
+The server, client and load generator share one typed schema loaded by the repository `config` module. The default file is `examples/websocket/config.yaml`; select the dotenv form with `-config`:
 
 ```bash
 go run ./examples/websocket -config=examples/websocket/.env
@@ -62,34 +48,13 @@ go run ./examples/websocket/client -config=examples/websocket/.env
 go run ./examples/websocket/loadtest -config=examples/websocket/.env
 ```
 
-Configuration precedence, from lowest to highest:
+Precedence, lowest to highest:
 
-1. Built-in safe defaults.
-2. YAML or `.env` file selected by `-config`.
-3. `WS_EXAMPLE_*` operating-system environment variables.
-4. Legacy token environment variables `WS_DEMO_TOKEN` and `WS_ADMIN_TOKEN`.
-5. Explicit command-line flags.
-
-Select a file for every binary without repeating `-config`:
-
-```bash
-export WS_EXAMPLE_CONFIG=examples/websocket/.env
-```
-
-When running from `examples/websocket`, the loader also accepts a local `config.yaml` automatically.
-
-Environment override examples:
-
-PowerShell:
-
-```powershell
-$env:WS_EXAMPLE_SERVER_ADDR=":18080"
-$env:WS_EXAMPLE_CLIENT_URL="ws://127.0.0.1:18080/ws"
-$env:WS_EXAMPLE_LOADTEST_TARGET="ws://127.0.0.1:18080/ws"
-$env:WS_EXAMPLE_CLIENT_TOKEN="replacement-token"
-```
-
-Bash:
+1. Built-in defaults.
+2. The YAML or `.env` file selected by `-config` (or `WS_EXAMPLE_CONFIG`).
+3. `WS_EXAMPLE_*` environment variables.
+4. `WS_DEMO_TOKEN` and `WS_ADMIN_TOKEN` environment variables.
+5. Command-line flags.
 
 ```bash
 export WS_EXAMPLE_SERVER_ADDR=:18080
@@ -98,801 +63,253 @@ export WS_EXAMPLE_LOADTEST_TARGET=ws://127.0.0.1:18080/ws
 export WS_EXAMPLE_CLIENT_TOKEN=replacement-token
 ```
 
-## Quick Start
+PowerShell: `$env:WS_EXAMPLE_SERVER_ADDR=":18080"` and so on.
 
-The default YAML already selects standalone net/http, scripted client mode, matching tokens, and matching URLs. Start the server:
+The checked-in file also holds `broker_key` (at least 32 bytes, identical on every node), which signs delivery messages between nodes.
 
-```bash
-go run ./examples/websocket
-```
+## Quick start
 
-Run the scripted client in another terminal:
+The default configuration selects net/http, Redis delivery, scripted client mode, matching tokens and matching URLs.
 
 ```bash
-go run ./examples/websocket/client
+go run ./examples/websocket           # terminal 1: server
+go run ./examples/websocket/client    # terminal 2: scripted client
 ```
 
-The scripted client performs:
+The scripted client probes health and stats, authenticates, then runs `session.info`, `system.ping`, `room.join`, `chat.send`, `user.notify`, `room.leave` and a normal close.
 
-1. HTTP health and stats probes.
-2. WebSocket authentication with a structured identity.
-3. `session.info`.
-4. `system.ping`.
-5. `room.join`.
-6. `chat.send`.
-7. `user.notify`.
-8. `cluster.broadcast` when `-account=admin`.
-9. `room.leave`.
-10. A normal WebSocket close.
-
-## Server Flags
+### Server flags
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `-config` | `examples/websocket/config.yaml` | YAML or `.env` configuration file |
-| `-stack` | Config `server_stack` | HTTP adapter: `nethttp`, `fiber`, `gin`, or `echo` |
-| `-broker` | Config `server_broker` | Message router: `standalone`, `redis`, or `nats` |
-| `-addr` | Config `server_addr` | HTTP listen address |
-| `-redis` | Config `server_redis` | Redis address for `-broker=redis` |
-| `-nats` | Config `server_nats` | NATS URL for `-broker=nats` |
-| `-tenant` | Config `server_tenant` | Tenant used when a client omits `tenant_id` |
-
-Examples:
+| `-config` | `examples/websocket/config.yaml` | YAML or `.env` file |
+| `-stack` | `server_stack` | `nethttp`, `fiber`, `gin` or `echo` |
+| `-broker` | `server_broker` | Targeted delivery: `redis` or `nats` (Redis always holds the registry) |
+| `-addr` | `server_addr` | HTTP listen address |
+| `-redis` | `server_redis` | Redis address (registry, and delivery for `-broker=redis`) |
+| `-nats` | `server_nats` | NATS URL for `-broker=nats` |
+| `-tenant` | `server_tenant` | Tenant used when a client omits `tenant_id` |
 
 ```bash
-go run ./examples/websocket -stack=gin -broker=standalone -addr=:8080
+go run ./examples/websocket -stack=gin -broker=redis -addr=:8080
 go run ./examples/websocket -stack=echo -broker=redis -redis=127.0.0.1:6379 -addr=:8080
 go run ./examples/websocket -stack=fiber -broker=nats -nats=nats://127.0.0.1:4222 -addr=:8080
 ```
 
-All four stacks expose the same routes and WebSocket protocol.
+All four stacks expose the same routes and protocol, and the client does not change when you switch stacks. If the chosen broker is unreachable, startup fails; it never falls back to standalone mode.
 
-## HTTP Routes
+### HTTP routes
 
 | Route | Authentication | Purpose |
 |---|---|---|
-| `GET /ws` | Configured client bearer token | WebSocket upgrade |
-| `GET /health` | Public in this local example | Manager readiness |
-| `GET /admin/stats` | Configured admin bearer token | Manager, executor, observer, limiter, and broker statistics |
-| `GET /admin/shard?shard=<id>` | Configured admin bearer token | One shard's connection count |
+| `GET /ws` | Client bearer token | WebSocket upgrade |
+| `GET /livez` | Public | Liveness: 200 while the process runs; never depends on brokers or draining |
+| `GET /readyz`, `GET /health` | Public in this local example | Readiness: 503 while draining or when the executor/broker is unavailable (`/health` is an alias) |
+| `GET /admin/stats` | Admin bearer token | Manager, executor, observer, limiter and broker statistics |
+| `GET /admin/shard?shard=<id>` | Admin bearer token | One shard's connection count |
 
-Production applications should normally protect health topology, stats, and shard metadata on an internal listener or through administrator authorization.
-
-Probe manually:
+Point the orchestrator's liveness probe at `/livez` and the load balancer's readiness probe at `/readyz`. Using one endpoint for both is an outage amplifier: when Redis or NATS goes down, a combined probe fails on every node and the orchestrator restarts healthy processes, dropping every WebSocket, instead of just removing them from rotation. In production keep `/readyz`, stats and shard metadata on an internal listener.
 
 ```bash
 curl http://127.0.0.1:8080/health
-
-curl \
-  -H "Authorization: Bearer local-admin-token" \
-  http://127.0.0.1:8080/admin/stats
+curl -H "Authorization: Bearer local-admin-token" http://127.0.0.1:8080/admin/stats
 ```
 
-## WebSocket Authentication
+## Authentication and authorization
 
-The client sends identity fields as query parameters and the token as an HTTP header:
+The client sends identity fields as query parameters and the token as a header:
 
 ```text
-ws://127.0.0.1:8080/ws
-  ?user_id=alice
-  &tenant_id=demo
-  &account_id=member
-  &session_id=alice-laptop
-
+ws://127.0.0.1:8080/ws?user_id=alice&tenant_id=demo&account_id=member&session_id=alice-laptop
 Authorization: Bearer <configured-client-token>
 X-Request-ID: client-alice-laptop
 ```
 
-The server creates:
+The server turns these into a `core.Identity{UserID, TenantID, AccountID, SessionID, ExpiresAt}` that expires after 8 hours. Query-selected identity is acceptable only because this is a local demonstration with one shared token. A real service derives identity from validated JWT claims, a trusted session, mTLS metadata or authenticated middleware.
 
-```go
-core.Identity{
-    UserID:    "alice",
-    TenantID:  "demo",
-    AccountID: "member",
-    SessionID: "alice-laptop",
-    ExpiresAt: time.Now().Add(8 * time.Hour),
-}
-```
+The example `demoAuthorizer` applies two rules: every event needs a non-empty `UserID` and `TenantID`, and a room ID must begin with `<TenantID>:` (so `demo:lobby` is allowed for tenant `demo`, and `another-tenant:lobby` is not). The authorizer runs before the handler; unauthorized events are dropped and counted by the observer, and room authorization errors are returned by the room handler as an `error` event.
 
-The query-based identity is acceptable only because this is a local demonstration and the bearer token is shared. A production service should derive identity from validated JWT claims, a trusted session, mTLS metadata, or authenticated middleware.
+## Events
 
-## Authorization Rules
-
-The example `demoAuthorizer` applies two policies.
-
-Room policy:
-
-```text
-identity tenant = demo
-allowed room     = demo:lobby
-denied room      = another-tenant:lobby
-```
-
-The room ID must begin with:
-
-```text
-<TenantID>:
-```
-
-Event policy:
-
-- Every event requires non-empty `UserID` and `TenantID`.
-- `cluster.broadcast` additionally requires `AccountID == "admin"`.
-
-The authorizer runs before the business handler. Unauthorized events are dropped and counted by the observer. Room authorization errors are returned as an `error` event by the room handler.
-
-## Event Envelope
-
-Every client message is one WebSocket text frame containing:
+Client messages are single text frames:
 
 ```json
-{
-  "type": "event.name",
-  "data": {}
-}
+{"type": "event.name", "data": {}}
 ```
 
-Server messages use:
+Server messages add `request_id`:
 
 ```json
-{
-  "type": "event.name",
-  "data": {},
-  "request_id": "client-session-id"
-}
+{"type": "event.name", "data": {}, "request_id": "client-session-id"}
 ```
 
-## Supported Events
+| Request `type` | `data` | Response type | Behavior |
+|---|---|---|---|
+| `session.info` | `{}` | `session.info.result` | Identity, assigned shard, request ID and server time |
+| `system.ping` | `{}` | `system.pong` | Application-level ping, separate from protocol ping/pong frames |
+| `room.join` | `{"room_id":"demo:lobby"}` | `room.joined` | Authorizes and adds this connection; idempotent; reports connections in the room on this node |
+| `room.leave` | `{"room_id":"demo:lobby"}` | `room.left` | Idempotent |
+| `chat.send` | `{"room_id":"demo:lobby","text":"hello room"}` | `chat.message` to every room member on any node | Checks room access, then calls `routing.Router.SendToRoom` with the verified tenant; the sender receives its own message |
+| `user.notify` | `{"user_id":"bob","text":"..."}` | `user.notification` to every session of that user in the sender's tenant | Calls `routing.Router.SendToUser`; the payload never selects the tenant |
 
-### `session.info`
+Chat messages are not persisted. A production chat service should store the message first, then publish the live update.
 
-Purpose: inspect the authenticated identity, assigned shard, request ID, and server time.
-
-Request:
+**`error` events.** Business handlers report validation and room errors as:
 
 ```json
-{
-  "type": "session.info",
-  "data": {}
-}
+{"type":"error","data":{"source":"room.join","code":"FORBIDDEN","message":"You do not have permission to perform this operation"},"request_id":"client-alice-laptop"}
 ```
 
-Response type:
+Only `source`, `code` and `message` are published. Known core authorization, payload, connection, timeout and room-limit failures map to fixed public messages. Application validation errors authored as `xerrors` with a 4xx status keep their public code and message, while their wrapped causes stay in server logs. Unknown errors and all 5xx failures become `INTERNAL_ERROR` with a generic message; raw `err.Error()`, error fields and stacks never reach clients. Events rejected by the authorizer before the handler runs are counted as dropped and produce no `error` event.
 
-```text
-session.info.result
-```
-
-Response data contains:
-
-```json
-{
-  "identity": {
-    "UserID": "alice",
-    "TenantID": "demo",
-    "AccountID": "member",
-    "SessionID": "alice-laptop",
-    "ExpiresAt": "..."
-  },
-  "shard_id": "shard-...",
-  "request_id": "client-alice-laptop",
-  "server_time": "..."
-}
-```
-
-### `system.ping`
-
-Purpose: application-level request/response demonstration. This is separate from protocol-level WebSocket ping/pong frames managed by the connection pumps.
-
-Request:
-
-```json
-{
-  "type": "system.ping",
-  "data": {}
-}
-```
-
-Response type:
-
-```text
-system.pong
-```
-
-### `room.join`
-
-Purpose: authorize and add the current physical connection to a room.
-
-Request:
-
-```json
-{
-  "type": "room.join",
-  "data": {
-    "room_id": "demo:lobby"
-  }
-}
-```
-
-Response type:
-
-```text
-room.joined
-```
-
-Joining is idempotent. The response includes the physical connection count currently in the room on this node.
-
-### `room.leave`
-
-Request:
-
-```json
-{
-  "type": "room.leave",
-  "data": {
-    "room_id": "demo:lobby"
-  }
-}
-```
-
-Response type:
-
-```text
-room.left
-```
-
-Leaving is idempotent.
-
-### `chat.send`
-
-Purpose: fan out a chat-style message to local room members and peer nodes.
-
-Request:
-
-```json
-{
-  "type": "chat.send",
-  "data": {
-    "room_id": "demo:lobby",
-    "text": "hello room"
-  }
-}
-```
-
-Received event type:
-
-```text
-chat.message
-```
-
-The handler calls both:
-
-```go
-shard.SendToRoom(roomID, payload)
-shard.BroadcastRoomMessage(roomID, payload)
-```
-
-`SendToRoom` reaches local room members. `BroadcastRoomMessage` publishes to peer cluster nodes. Publishing alone does not perform local fan-out.
-
-This example does not persist chat messages. A production chat service should store the message first, then publish the live update.
-
-### `user.notify`
-
-Purpose: send a notification to all active sessions for one user locally and across peer nodes.
-
-Request:
-
-```json
-{
-  "type": "user.notify",
-  "data": {
-    "user_id": "bob",
-    "text": "you have a new notification"
-  }
-}
-```
-
-Received event type:
-
-```text
-user.notification
-```
-
-The example invokes local and cross-node paths:
-
-```go
-shard.SendToUser(userID, payload)
-shard.BroadcastUserNotification(userID, payload)
-```
-
-### `cluster.broadcast`
-
-Purpose: broadcast to every connection in the sender's shard locally and on peer nodes.
-
-Authorization requirement:
-
-```text
-AccountID == "admin"
-```
-
-Request:
-
-```json
-{
-  "type": "cluster.broadcast",
-  "data": {
-    "text": "maintenance starts soon"
-  }
-}
-```
-
-Received event type:
-
-```text
-cluster.broadcast
-```
-
-The example calls `Shard.BroadcastGlobal`, which performs local broadcast and broker publication.
-
-### `error`
-
-Business handlers return validation or room-operation errors as:
-
-```json
-{
-  "type": "error",
-  "data": {
-    "source": "room.join",
-    "message": "websocket operation unauthorized"
-  },
-  "request_id": "client-alice-laptop"
-}
-```
-
-Authorization failures rejected before handler execution are counted as dropped events and do not automatically generate this response.
-
-## Client Flags
+## Client
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `-config` | `examples/websocket/config.yaml` | YAML or `.env` configuration file |
-| `-url` | Config `client_url` | WebSocket endpoint |
-| `-user` | Config `client_user` | Identity `UserID` |
-| `-tenant` | Config `client_tenant` | Identity `TenantID` |
-| `-account` | Config `client_account` | Identity `AccountID`; use `admin` for cluster broadcast |
-| `-session` | Config or generated | Identity `SessionID` |
-| `-token` | Config `client_token` | Client bearer token |
-| `-admin-token` | Config `admin_token` or client token | Admin probe token |
-| `-mode` | Config `client_mode` | `interactive`, `script`, or `single` |
-| `-room` | Config `client_room` | Default room |
-| `-message` | Config `client_message` | Message for script or single mode |
-| `-target-user` | Config `client_target_user` | Recipient for scripted notification |
-| `-probe` | Config `client_probe` | Probe health and stats before connecting |
+| `-config` | `examples/websocket/config.yaml` | Configuration file |
+| `-url` | `client_url` | WebSocket endpoint |
+| `-user`, `-tenant`, `-account`, `-session` | config (session generated if empty) | Identity fields |
+| `-token` | `client_token` | Client bearer token |
+| `-admin-token` | `admin_token` or the client token | Admin probe token |
+| `-mode` | `client_mode` (`script` in the checked-in config) | `interactive`, `script` or `single` |
+| `-room`, `-message`, `-target-user` | config | Default room, message, notification recipient |
+| `-probe` | `client_probe` | Probe health and stats before connecting |
 
-## Interactive Client Commands
-
-Start:
-
-```bash
-go run ./examples/websocket/client \
-  -mode=interactive \
-  -user=alice \
-  -tenant=demo \
-  -account=admin
-```
-
-Commands:
+Interactive commands:
 
 ```text
-/info
-/ping
-/join demo:lobby
-/leave demo:lobby
-/chat demo:lobby hello everyone
-/notify bob hello bob
-/broadcast maintenance starts soon
-/raw {"type":"system.ping","data":{}}
-/help
-/quit
+/info    /ping    /join <room>    /leave <room>
+/chat <room> <text>    /notify <user> <text>
+/raw {"type":"system.ping","data":{}}    /help    /quit
 ```
 
 A line without a slash is sent as `chat.send` to the default `-room`.
 
-## Scripted and Single Modes
+```bash
+# scripted walkthrough (no stdin; good for smoke tests)
+go run ./examples/websocket/client -mode=script -user=alice -tenant=demo -account=admin -target-user=bob
+# one room message, then wait briefly for replies
+go run ./examples/websocket/client -mode=single -user=alice -room=demo:lobby -message="one message"
+```
 
-Scripted protocol walkthrough:
+### Two users in one room
+
+Run the server, then in two terminals (each `-mode=interactive`):
 
 ```bash
-go run ./examples/websocket/client \
-  -mode=script \
-  -user=alice \
-  -tenant=demo \
-  -account=admin \
-  -target-user=bob
+go run ./examples/websocket/client -mode=interactive -user=bob   -room=demo:lobby   # then: /join demo:lobby
+go run ./examples/websocket/client -mode=interactive -user=alice -room=demo:lobby   # then: /join demo:lobby, /chat demo:lobby hello bob
 ```
 
-Send one room message and wait briefly for responses:
+Both receive `chat.message`.
 
-```bash
-go run ./examples/websocket/client \
-  -mode=single \
-  -user=alice \
-  -room=demo:lobby \
-  -message="one message"
-```
-
-Scripted mode is suitable for smoke tests and MCP-driven verification because it does not require stdin interaction.
-
-## Multi-Client Room Example
-
-Terminal 1, start server:
-
-```bash
-go run ./examples/websocket -stack=nethttp -broker=standalone
-```
-
-Terminal 2, Bob joins the room:
-
-```bash
-go run ./examples/websocket/client -mode=interactive -user=bob -room=demo:lobby
-```
-
-Then enter:
-
-```text
-/join demo:lobby
-```
-
-Terminal 3, Alice joins and sends:
-
-```bash
-go run ./examples/websocket/client -mode=interactive -user=alice -room=demo:lobby
-```
-
-Then enter:
-
-```text
-/join demo:lobby
-/chat demo:lobby hello bob
-```
-
-Both clients should receive `chat.message`.
-
-## Multi-Device User Example
-
-Run two clients with the same user but different sessions:
+### One user on two devices
 
 ```bash
 go run ./examples/websocket/client -mode=interactive -user=alice -session=alice-laptop
 go run ./examples/websocket/client -mode=interactive -user=alice -session=alice-phone
 ```
 
-From another client:
+From a third client, `/notify alice hello` reaches both sessions, within the per-user connection limit.
 
-```text
-/notify alice notification for every alice session
-```
+### Two nodes
 
-Both Alice sessions should receive `user.notification`, subject to the configured per-user connection limit.
-
-## Redis Cluster Example
-
-Start Redis. The repository includes queue infrastructure under `docker/queue`; any reachable Redis instance is sufficient for this example.
-
-Start node A:
+Start any Redis, then two servers on different ports and stacks:
 
 ```bash
-go run ./examples/websocket \
-  -stack=nethttp \
-  -broker=redis \
-  -redis=127.0.0.1:6379 \
-  -addr=:8080
+go run ./examples/websocket -stack=nethttp -broker=redis -redis=127.0.0.1:6379 -addr=:8080
+go run ./examples/websocket -stack=gin     -broker=redis -redis=127.0.0.1:6379 -addr=:8081
 ```
 
-Start node B:
+Connect Bob to `:8081` and Alice to `:8080` (`-url=ws://127.0.0.1:8081/ws`), have both `/join demo:lobby`, and Alice's `/chat demo:lobby cross-node hello` reaches Bob. Use `-broker=nats -nats=nats://127.0.0.1:4222` for NATS Core; NATS here is best-effort and does not use JetStream.
 
-```bash
-go run ./examples/websocket \
-  -stack=gin \
-  -broker=redis \
-  -redis=127.0.0.1:6379 \
-  -addr=:8081
-```
+## Limits used by the example
 
-Connect Bob to node B:
-
-```bash
-go run ./examples/websocket/client \
-  -url=ws://127.0.0.1:8081/ws \
-  -mode=interactive \
-  -user=bob
-```
-
-Join:
-
-```text
-/join demo:lobby
-```
-
-Connect Alice to node A and send:
-
-```bash
-go run ./examples/websocket/client \
-  -url=ws://127.0.0.1:8080/ws \
-  -mode=interactive \
-  -user=alice
-```
-
-```text
-/join demo:lobby
-/chat demo:lobby cross-node hello
-```
-
-Bob should receive the room message through Redis Pub/Sub.
-
-## NATS Cluster Example
-
-Run the same two-node scenario with:
-
-```bash
--broker=nats -nats=nats://127.0.0.1:4222
-```
-
-Core NATS remains best-effort. The example does not use JetStream persistence.
-
-## Framework Matrix
-
-| Stack | Server command |
-|---|---|
-| net/http | `go run ./examples/websocket -stack=nethttp` |
-| Gin | `go run ./examples/websocket -stack=gin` |
-| Echo | `go run ./examples/websocket -stack=echo` |
-| Fiber | `go run ./examples/websocket -stack=fiber` |
-
-The client command does not change when switching stacks.
-
-## Manager Configuration Used by the Example
+These are demonstration limits, not capacity claims.
 
 | Setting | Value |
 |---|---:|
-| `MaxConnections` | 20,000 |
-| `MaxShards` | 64 |
-| `MaxShardConnections` | 1,000 |
-| `SendQueueSize` | 128 |
-| `InboundQueueSize` | 1,024 |
+| `MaxConnections` / `MaxShards` / `MaxShardConnections` | 20,000 / 64 / 1,000 |
+| `SendQueueSize` / `InboundQueueSize` | 128 / 1,024 |
 | `MaxMessageBytes` | 16 KiB |
-| `MessagesPerSecond` | 20 |
-| `MessageBurst` | 50 |
-| `BytesPerSecond` | 32 KiB |
-| `ByteBurst` | 64 KiB |
-| `MaxPendingHandlers` | 16 per connection |
-| `MaxHandlerGoroutines` | 64 per manager |
+| `MessagesPerSecond` / `MessageBurst` | 20 / 50 |
+| `BytesPerSecond` / `ByteBurst` | 32 KiB / 64 KiB |
+| `MaxPendingHandlers` / `MaxHandlerGoroutines` | 16 per connection / 64 per manager |
 | `MaxRoomsPerConnection` | 50 |
 | `SlowConsumerDropThreshold` | 2 consecutive full queues |
-| `MaxConnectionsPerUser` | 5 per node |
-| `MaxConnectionsPerAccount` | 100 per node |
-| `MaxConnectionsPerTenant` | 5,000 per node |
-| `WriteWait` | 5 seconds |
-| `PongWait` | 60 seconds |
-| `PingPeriod` | 50 seconds |
+| `MaxConnectionsPerUser` / `Account` / `Tenant` | 5 / 100 / 5,000 per node |
+| `WriteWait` / `PongWait` / `PingPeriod` | 5s / 60s / 50s |
+| Upgrade rate limit | 100/s, burst 200, 20 connections per IP |
 
-These values are example limits, not production capacity claims.
+The queue, concurrency, connection and handshake limits are configurable through the YAML keys `executor_partitions`, `executor_queue_size`, `handler_concurrency`, `send_queue_size`, `inbound_queue_size`, `max_connections`, `max_connections_per_user`, `max_connections_per_account`, `max_connections_per_tenant`, `upgrade_rate`, `upgrade_burst` and `max_connections_per_ip`, or the matching `WS_EXAMPLE_` variables. Values must be positive. Raising a limit alone does not show higher capacity; tune against server queue and rejection metrics.
 
-## Graceful Shutdown Sequence
+## Shutdown
 
-On `SIGINT` or `SIGTERM`, the server:
+On `SIGINT` or `SIGTERM` the server stops HTTP admission with a 15-second deadline, then calls `manager.Shutdown` with a fresh 15-second deadline, so a slow HTTP drain cannot exhaust the session cleanup budget. Manager shutdown closes pumps and shards, drains the owned executor, unregisters this manager's pub/sub handlers, shuts down the owned pub/sub manager and closes the Redis/NATS client; the logger is closed last. The same cleanup runs if the HTTP listener exits unexpectedly.
 
-1. Stops HTTP admission.
-2. Calls `manager.Shutdown` with a 15-second deadline.
-3. Closes active connection pumps and shards.
-4. Drains the owned event executor.
-5. Unregisters manager-specific pub/sub handlers.
-6. Shuts down the owned Redis/NATS pub/sub manager.
-7. Closes the underlying Redis or NATS client.
-8. Closes the logger.
+## Failure examples
 
-The server also performs cleanup when the HTTP listener exits unexpectedly.
+- Wrong client token: `HTTP 401 unauthorized`.
+- `/join private:lobby` as tenant `demo`: the room handler replies with `error source=room.join`.
+- An event the authorizer refuses is dropped before the handler runs; the observer's `EventDropped` counter increases and no `error` event is sent.
+- A message beyond the rate or size limits produces the protocol-level `error` envelope described in [CLIENT_PROTOCOL.md](../../websocket/CLIENT_PROTOCOL.md).
 
-## Failure and Error Examples
+## Load generator
 
-Wrong client token:
-
-```text
-HTTP 401 unauthorized
-```
-
-Join another tenant's room:
-
-```text
-/join private:lobby
-```
-
-Expected response:
-
-```text
-error source=room.join
-```
-
-Broadcast as a non-admin account:
-
-```text
-/broadcast hello
-```
-
-Expected behavior:
-
-- The authorizer drops the event before handler execution.
-- Observer `EventDropped` increases.
-- No broadcast is sent.
-- No automatic error envelope is generated for pre-handler authorization rejection.
-
-Broker unavailable with `-broker=redis` or `-broker=nats`:
-
-- Application startup exits with an error.
-- The example does not silently downgrade to standalone mode.
-
-## Load Generator
-
-The separate load generator supports:
-
-```text
-message
-idle
-churn
-fanout
-reconnect
-rolling-drain
-```
-
-Example:
+Scenarios: `message`, `idle`, `churn`, `fanout`, `reconnect`, `rolling-drain`.
 
 ```bash
 go run ./examples/websocket/loadtest
-```
-
-Override only the desired load values:
-
-```bash
 go run ./examples/websocket/loadtest -connections=10 -messages=20 -scenario=message -rate=1
 ```
 
-The load generator reads `loadtest_*`, client credentials, tenant, and account from the shared file. It appends a unique structured identity to every connection. Its default `system.ping` event always receives a response, making the latency metrics meaningful.
+Flags: `-config`, `-target`, `-token`, `-tenant`, `-account`, `-accounts`, `-connections`, `-messages`, `-hold`, `-slow-readers`, `-event`, `-scenario`, `-reconnects`, `-churn-delay`, `-group-size`, `-rate`, `-output`. Defaults come from the `loadtest_*` keys, and each connection gets a unique structured identity. The default `system.ping` event always receives a response, so its latency metrics are meaningful. The load generator is for repeatable stress; the client is for functional checks and manual inspection.
 
-The load generator is intended for repeatable stress scenarios. The protocol-aware client is intended for functional examples and manual inspection.
-
-For small-group chat, use the cluster gateway described below. Every client joins a unique test room, waits for all joins,
-then sends `chat.send` at the requested per-connection rate:
+**Small-group chat (`fanout`).** Start the server with `-config=examples/websocket/config.loadtest.yaml`, then:
 
 ```bash
 go run ./examples/websocket/loadtest -config=examples/websocket/config.loadtest.yaml -scenario=fanout -output=fanout.json
 ```
 
-Start the cluster gateway with `-config=examples/websocket/config.loadtest.yaml`
-and provide matching client/admin credentials through the environment. The legacy
-server above scopes room delivery by shard; use the cluster's targeted room router
-for groups spanning users on different shards.
+Every client joins a unique test room, all joins complete, then each sends `chat.send` at the requested per-connection rate. `group-size` counts every recipient including the sender, and `connections` must be divisible by it: 1,000 connections, 60 messages and groups of 5 expect 300,000 receipts. Missing or duplicate receipts fail the run, and the final receipt wait is bounded to 10 seconds after each sender finishes. Messages are small correlation strings, so this does not simulate 1 KiB frames or persistence.
 
-`group-size` counts all recipients including the sender (both examples echo to the
-sender). Connections must be divisible by group size. With 1,000 connections,
-60 messages and groups of 5, expected client receipts are 300,000. Missing or
-duplicate receipts fail the run. The final receipt wait is bounded to 10 seconds
-after each sender finishes. Test messages are small correlation strings; this
-command does not simulate 1 KiB frames or persistence/business processing.
+`config.loadtest.yaml` raises the handshake limits to 1,000/s, burst 4,000 and 2,000 per IP for a local generator with 1,000 sockets. Use it on both server and loadtest; credentials still come from environment variables. `-accounts=10` assigns clients to ten suffixed demo accounts without changing server quotas (100 per account, 5,000 per tenant).
 
-All scenarios run a socket reader during idle/hold, so server ping/pong continues.
-`reconnect` reuses each client's session ID across cycles; `churn` creates a new
-session ID per cycle. Run IDs isolate separate invocations. `rolling-drain` is an
-idle probe while an operator drains the server: disconnects are reported as errors,
-and it does not initiate deployment or automatically reconnect.
+Notes on the other scenarios and output:
 
-`successfulConnectionsCumulative` counts successful handshakes across cycles;
-`peakActiveConnections` measures concurrent sockets, and `activeConnectionsAtEnd`
-should return to zero. `expectedReceipts`, `received`, `missingReceipts` and
-`duplicateReceipts` measure application frames at clients. Fanout percentiles
-measure send-to-client receipt, including intentional slow-reader delays. Latency
-storage uses the first 100,000 receipts (`latencySamples`), so larger-run percentiles
-describe that initial sample. Message/reconnect use one outstanding request per
-client; `system.ping` waits specifically for `system.pong`. A custom `-event` must
-be a request/reply event without unrelated unsolicited replies. `-rate=0` removes
-pacing; a slow request/reply cannot sustain the requested rate.
+- Every scenario keeps a socket reader running during idle/hold, so server ping/pong continues.
+- `reconnect` reuses each client's session ID across cycles; `churn` creates a new one per cycle. `rolling-drain` is an idle probe while an operator drains the server: disconnects are reported as errors, and it neither starts a deployment nor reconnects.
+- `successfulConnectionsCumulative` counts successful handshakes across cycles, `peakActiveConnections` the concurrent sockets, and `activeConnectionsAtEnd` should return to zero. `expectedReceipts`, `received`, `missingReceipts` and `duplicateReceipts` count application frames at clients. Fan-out percentiles measure send-to-client receipt, including intentional slow-reader delays, and use the first 100,000 receipts (`latencySamples`).
+- `message` and `reconnect` use one outstanding request per client, and `system.ping` waits specifically for `system.pong`. A custom `-event` must be a request/reply event with no unrelated unsolicited replies. `-rate=0` removes pacing, and a slow request/reply cannot sustain the requested rate.
+- `clientHeap*` and `clientGoroutines*` describe the load generator process, not the server; collect server `/admin/stats` separately and avoid running the generator on the server host when measuring capacity. Without TLS, real payload sizes, broker topology and a sustained soak, these runs do not establish production capacity.
 
-`clientHeap*` and `clientGoroutines*` describe the load generator process, not the
-server. Collect server `/admin/stats` separately. Avoid running the load generator
-on the server host when measuring capacity. These runs do not establish production
-capacity without TLS, real payload sizes, broker topology and a sustained soak.
-
-The default quota remains 100 connections/account and 5,000/tenant. `-accounts=10`
-assigns clients to ten suffixed demo accounts; it does not change server quotas.
-This identity selection is specific to the local demo authentication policy.
-
-Manager limits are configurable through YAML and corresponding `WS_EXAMPLE_`
-environment variables: `executor_partitions` (default CPU count),
-`executor_queue_size` (256), `handler_concurrency` (64), `send_queue_size` (128),
-`inbound_queue_size` (1,024), `max_connections` (20,000),
-`max_connections_per_user` (5), `max_connections_per_account` (100), and
-`max_connections_per_tenant` (5,000). Values must be positive. Tune these against
-server queue/rejection metrics; increasing concurrency or queue size alone does
-not demonstrate higher capacity. `loadtest_group_size`, `loadtest_rate` and
-`loadtest_accounts` provide shared defaults for the new load flags.
-
-Handshake limits are configurable too: `upgrade_rate` (100/s), `upgrade_burst`
-(200) and `max_connections_per_ip` (20). These remain enabled. The opt-in
-`config.loadtest.yaml` sets 1,000/s, burst 4,000 and 2,000/IP for a local generator
-with 1,000 sockets. Use that file on both server and loadtest for larger message
-tests; credentials come from environment variables. These settings are for an
-isolated load test and do not establish deployment limits.
-
-HTTP shutdown and WebSocket manager shutdown each receive a fresh 15-second
-deadline, so a slow HTTP drain does not exhaust the session cleanup budget.
-
-## Full Local Test
-
-Use the checked-in YAML without exporting any variables.
-
-Terminal 1:
-
-```bash
-go run ./examples/websocket
-```
-
-Terminal 2, full functional protocol scenario:
-
-```bash
-go run ./examples/websocket/client
-```
-
-Terminal 2, load scenario using the same URL and token:
-
-```bash
-go run ./examples/websocket/loadtest
-```
-
-To test `.env` loading, add the same `-config` value to all three commands:
-
-```bash
-go run ./examples/websocket -config=examples/websocket/.env
-go run ./examples/websocket/client -config=examples/websocket/.env
-go run ./examples/websocket/loadtest -config=examples/websocket/.env
-```
-
-## Mapping to Production
-
-Replace these demonstration choices:
+## Moving to production
 
 | Example choice | Production replacement |
 |---|---|
-| Shared static bearer token | JWT, secure session, mTLS, or trusted identity middleware |
-| Query identity fields | Claims from authenticated context |
-| In-memory chat event | Persist message before fan-out |
+| Shared static bearer token | JWT, secure session, mTLS or trusted identity middleware |
+| Identity from query parameters | Claims from the authenticated context |
+| In-memory chat event | Persist the message before fan-out |
 | Public health route | Internal listener or infrastructure authorization |
 | Static authorizer | Domain permission service or cached policy |
-| Node-local quotas only | Distributed reservation if strict cluster quota is required |
-| Redis Pub/Sub/Core NATS | Domain persistence plus outbox/inbox or a dedicated queue for messages that cannot be lost |
+| Node-local quotas only | Distributed reservation when a strict cluster quota is needed |
+| Redis Pub/Sub / NATS Core | Domain persistence plus outbox/inbox, or a durable queue, for messages that must not be lost |
 | Configurable demo limits | Values established by Linux/TLS load and soak testing |
 
-## Build and Test
+Shard-local user and room IDs must be globally unique; use the tenant-scoped router shown in [`cluster`](cluster/README.md) when IDs are unique only within a tenant. See the [module guide](../../websocket/README.md) for architecture, security and tuning.
+
+## Build and test
 
 ```bash
-go build ./examples/websocket
-go build ./examples/websocket/client
-go build ./examples/websocket/loadtest
-go test ./websocket/...
+go build ./examples/websocket ./examples/websocket/client ./examples/websocket/loadtest
+go test ./websocket/... ./examples/websocket/...
+go vet ./websocket/... ./examples/websocket/...
 ```
 
-Run static checks from the repository root:
+## Best Practices
 
-```bash
-go vet ./...
-git diff --check
-```
-
-## Related Documentation
-
-- `websocket/README.md`: complete module architecture, configuration, security, delivery, and tuning guide.
-
-## Targeted cluster architecture
-
-The separate [cluster example](cluster/README.md) runs two gateways with a Redis
-session registry, NATS or Redis targeted delivery, independent business workers,
-and a shared EventBus realtime-router group. It includes enqueue p95/p99 sampling.
+- Derive `Identity` from verified server-side data. Query-selected identity in this example is a local demonstration only.
+- Authorize publish and subscribe separately and scope rooms and routing by tenant.
+- Keep a same-origin check or an explicit allowlist; never disable the origin policy.
+- Use `/livez` for liveness and `/readyz` for readiness. One endpoint for both amplifies broker outages.
+- Treat demo limits as examples, not capacity claims; persist chat messages before publishing live updates.

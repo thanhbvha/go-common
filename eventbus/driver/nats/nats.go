@@ -11,9 +11,9 @@ import (
 	"time"
 
 	gonats "github.com/nats-io/nats.go"
-	"github.com/thanhbvha/go-common/eventbus/registry"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	commonnats "github.com/thanhbvha/go-common/nats"
+	"github.com/thanhbvha/go-common/v2/eventbus/registry"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	commonnats "github.com/thanhbvha/go-common/v2/nats"
 )
 
 func init() {
@@ -64,9 +64,6 @@ const delayLayoutMarkerKey = "meta.delay_layout"
 
 var (
 	_ transport.Transport               = (*natsTransport)(nil)
-	_ transport.Deduper                 = (*natsTransport)(nil)
-	_ transport.TopologyDeduper         = (*natsTransport)(nil)
-	_ transport.PublicationDeduper      = (*natsTransport)(nil)
 	_ transport.DLQAdmin                = (*natsTransport)(nil)
 	_ transport.CursorDLQAdmin          = (*natsTransport)(nil)
 	_ transport.StatsReader             = (*natsTransport)(nil)
@@ -277,7 +274,7 @@ func (t *natsTransport) Consume(ctx context.Context, sub transport.Subscription,
 	}
 	// Bind attaches to an existing durable: Unsubscribe releases the local
 	// subscription without deleting that durable consumer on the server.
-	defer nsub.Unsubscribe()
+	defer func() { _ = nsub.Unsubscribe() }() // best effort: the durable stays on the server
 	subscriptions := []*gonats.Subscription{nsub}
 	if sub.Topology.Kind == transport.EventTopology {
 		retryStream := t.retryStreamName(sub.Topology, group)
@@ -286,7 +283,7 @@ func (t *natsTransport) Consume(ctx context.Context, sub transport.Subscription,
 		if err != nil {
 			return fmt.Errorf("nats bind subscriber retry consumer: %w", err)
 		}
-		defer retrySub.Unsubscribe()
+		defer func() { _ = retrySub.Unsubscribe() }()
 		subscriptions = append(subscriptions, retrySub)
 	}
 
@@ -354,37 +351,10 @@ func consumerBatchSize(sub transport.Subscription) int {
 	return batchSize
 }
 
-func (t *natsTransport) Reserve(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	return t.reserve(ctx, dedupeStorageKey(nil, key), ttl)
-}
-
-func (t *natsTransport) Release(ctx context.Context, key string) error {
-	return t.release(ctx, dedupeStorageKey(nil, key))
-}
-
-func (t *natsTransport) ReserveTopology(ctx context.Context, topo transport.Topology, key string, ttl time.Duration) (bool, error) {
-	if err := topo.Validate(); err != nil {
-		return false, err
-	}
-	return t.reserve(ctx, dedupeStorageKey(&topo, key), ttl)
-}
-
-func (t *natsTransport) ReleaseTopology(ctx context.Context, topo transport.Topology, key string) error {
-	if err := topo.Validate(); err != nil {
-		return err
-	}
-	return t.release(ctx, dedupeStorageKey(&topo, key))
-}
-
 type publicationDedupeRecord struct {
 	State   string `json:"state"`
 	Owner   string `json:"owner"`
 	Expires int64  `json:"expires_unix_nano"`
-}
-
-func (t *natsTransport) BeginPublication(ctx context.Context, topo transport.Topology, key, reservationID string, ttl time.Duration) (transport.DedupeReservationState, error) {
-	reservation, err := t.BeginPublicationWithResult(ctx, topo, key, reservationID, ttl)
-	return reservation.State, err
 }
 
 func (t *natsTransport) BeginPublicationWithResult(ctx context.Context, topo transport.Topology, key, reservationID string, ttl time.Duration) (transport.PublicationReservation, error) {
@@ -505,66 +475,6 @@ func dedupeStorageKey(topo *transport.Topology, key string) string {
 		return "v1.legacy." + encode(key)
 	}
 	return fmt.Sprintf("v1.%s.%d.%s.%s", encode(topo.Namespace), topo.Kind, encode(topo.JobType), encode(key))
-}
-
-func (t *natsTransport) reserve(ctx context.Context, storageKey string, ttl time.Duration) (bool, error) {
-	if ttl <= 0 {
-		return false, fmt.Errorf("nats dedupe: TTL must be positive")
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	kv, err := t.js.KeyValue(dedupeBucket)
-	if err != nil {
-		return false, fmt.Errorf("nats dedupe open bucket: %w", err)
-	}
-	expires := []byte(strconv.FormatInt(t.now().Add(ttl).UnixNano(), 10))
-	for {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if _, err := kv.Create(storageKey, expires); err == nil {
-			return true, nil
-		} else if !errors.Is(err, gonats.ErrKeyExists) {
-			return false, fmt.Errorf("nats dedupe create: %w", err)
-		}
-
-		entry, err := kv.Get(storageKey)
-		if errors.Is(err, gonats.ErrKeyNotFound) || errors.Is(err, gonats.ErrKeyDeleted) {
-			continue
-		}
-		if err != nil {
-			return false, fmt.Errorf("nats dedupe read: %w", err)
-		}
-		expiresAt, err := strconv.ParseInt(string(entry.Value()), 10, 64)
-		if err != nil {
-			return false, fmt.Errorf("nats dedupe invalid expiry for %q: %w", storageKey, err)
-		}
-		if t.now().UnixNano() < expiresAt {
-			return false, nil
-		}
-		if _, err := kv.Update(storageKey, expires, entry.Revision()); err == nil {
-			return true, nil
-		} else if errors.Is(err, gonats.ErrKeyExists) {
-			continue // another contender changed the revision; inspect it again
-		} else {
-			return false, fmt.Errorf("nats dedupe replace expired reservation: %w", err)
-		}
-	}
-}
-
-func (t *natsTransport) release(ctx context.Context, storageKey string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	kv, err := t.js.KeyValue(dedupeBucket)
-	if err != nil {
-		return fmt.Errorf("nats dedupe open bucket: %w", err)
-	}
-	if err := kv.Delete(storageKey); err != nil && !errors.Is(err, gonats.ErrKeyNotFound) && !errors.Is(err, gonats.ErrKeyDeleted) {
-		return fmt.Errorf("nats dedupe release: %w", err)
-	}
-	return nil
 }
 
 func (t *natsTransport) Ping(ctx context.Context) error {

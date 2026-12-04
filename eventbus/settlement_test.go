@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type settlementTestDelivery struct {
@@ -86,7 +86,7 @@ func TestEngineRecordsMetricsOnlyAfterSettlementSuccess(t *testing.T) {
 	delivery := &settlementTestDelivery{failures: 1}
 	decision := transport.Decision{Kind: transport.DecisionRetry}
 
-	eng.settleDelivery(delivery, decision, "task", "job-id")
+	eng.settleDelivery(delivery, decision, MetricLabels{Kind: "task", Name: "task"}, "job-id")
 	if got := metrics.complete["retry"]; got != 0 {
 		t.Fatalf("retry success metrics after failed settlement = %d, want 0", got)
 	}
@@ -94,7 +94,7 @@ func TestEngineRecordsMetricsOnlyAfterSettlementSuccess(t *testing.T) {
 		t.Fatalf("settlement error logs = %d, want 1", logger.errors)
 	}
 
-	eng.settleDelivery(delivery, decision, "task", "job-id")
+	eng.settleDelivery(delivery, decision, MetricLabels{Kind: "task", Name: "task"}, "job-id")
 	if got := metrics.complete["retry"]; got != 1 {
 		t.Fatalf("retry success metrics after confirmed settlement = %d, want 1", got)
 	}
@@ -112,8 +112,8 @@ func TestSettlementPanicIsNotRetriedOrCompleted(t *testing.T) {
 	defer e.workerCancel()
 	base := &panickingSettlementDelivery{}
 	canceled := false
-	delivery := &observedDelivery{Delivery: &sessionDelivery{Delivery: base, cancel: func() { canceled = true }}, ctx: context.Background()}
-	e.settleDelivery(delivery, transport.Decision{Kind: transport.DecisionAck}, "task", "panic")
+	delivery := &observedDelivery{Delivery: &sessionDelivery{Delivery: base, fail: func(error) { canceled = true }}, ctx: context.Background()}
+	e.settleDelivery(delivery, transport.Decision{Kind: transport.DecisionAck}, MetricLabels{Kind: "task", Name: "task"}, "panic")
 	if base.calls != 1 {
 		t.Fatalf("settlement calls = %d, want 1", base.calls)
 	}

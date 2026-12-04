@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/thanhbvha/go-common/eventbus/driver/memory"
-	"github.com/thanhbvha/go-common/eventbus/registry"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	_ "github.com/thanhbvha/go-common/v2/eventbus/driver/memory"
+	"github.com/thanhbvha/go-common/v2/eventbus/registry"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
-func TestEngine_C4_StateMachine(t *testing.T) {
+func TestEngineStateMachine(t *testing.T) {
 	mem, _ := registry.Get("memory")
 	cfg := DefaultConfig()
 	cfg.Driver = "memory"
@@ -41,7 +41,7 @@ func TestEngine_C4_StateMachine(t *testing.T) {
 		t.Fatalf("Start failed: %v", err)
 	}
 
-	// Declaration after start should fail (Bug C4).
+	// Declaration after start should fail.
 	err = bus.DeclareTask("test2")
 	if !errors.Is(err, ErrAlreadyStarted) {
 		t.Fatalf("Expected ErrAlreadyStarted, got %v", err)
@@ -54,10 +54,10 @@ func TestEngine_C4_StateMachine(t *testing.T) {
 	}
 
 	bus.Stop(context.Background())
-	t.Log("Bug C4 fixed: state machine prevents invalid state transitions.")
+	t.Log("state machine prevents invalid state transitions")
 }
 
-func TestEngine_C10_Concurrency(t *testing.T) {
+func TestEngineConcurrencyLimit(t *testing.T) {
 	mem, _ := registry.Get("memory")
 	cfg := DefaultConfig()
 	cfg.Concurrency = 2 // Only 2 concurrent workers
@@ -104,12 +104,12 @@ func TestEngine_C10_Concurrency(t *testing.T) {
 	bus.Stop(context.Background())
 
 	if maxActive > 2 {
-		t.Fatalf("Bug C10 NOT fixed! Concurrency breached: expected max 2, got %d", maxActive)
+		t.Fatalf("concurrency limit breached: expected max 2, got %d", maxActive)
 	}
-	t.Logf("Bug C10 fixed: Concurrency limit respected (max active = %d)", maxActive)
+	t.Logf("concurrency limit respected (max active = %d)", maxActive)
 }
 
-func TestEngine_C1_ProcessTimeout(t *testing.T) {
+func TestEngineProcessTimeout(t *testing.T) {
 	mem, _ := registry.Get("memory")
 	cfg := DefaultConfig()
 	cfg.ProcessTimeout = 100 * time.Millisecond
@@ -145,10 +145,10 @@ func TestEngine_C1_ProcessTimeout(t *testing.T) {
 	}
 
 	bus.Stop(context.Background())
-	t.Log("Bug C1 fixed: ProcessTimeout cancels handler context correctly.")
+	t.Log("ProcessTimeout cancels the handler context")
 }
 
-func TestEngine_C14_PoisonMessage(t *testing.T) {
+func TestEnginePoisonMessage(t *testing.T) {
 	mem, _ := registry.Get("memory")
 	cfg := DefaultConfig()
 	cfg.MaxAttempts = 3
@@ -193,14 +193,14 @@ func TestEngine_C14_PoisonMessage(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if stats.DLQ != 1 {
-		t.Fatalf("Bug C14 NOT fixed! Expected 1 job in DLQ, got %d", stats.DLQ)
+		t.Fatalf("expected 1 job in DLQ, got %d", stats.DLQ)
 	}
 	b.Stop(ctx)
 
 	actualAttempts := atomic.LoadInt32(&attempts)
 	if actualAttempts > int32(cfg.MaxAttempts) {
-		t.Fatalf("Bug C14 NOT fixed! Handler executed %d times, max %d", actualAttempts, cfg.MaxAttempts)
+		t.Fatalf("handler executed %d times, max %d", actualAttempts, cfg.MaxAttempts)
 	}
 
-	t.Logf("Bug C14 fixed: Poison message caught by MaxAttempts (%d) and sent to DLQ.", cfg.MaxAttempts)
+	t.Logf("poison message stopped by MaxAttempts (%d) and sent to DLQ", cfg.MaxAttempts)
 }

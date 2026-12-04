@@ -6,14 +6,34 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 const (
-	kafkaEventLayoutOption = "kafka.event_layout"
-	kafkaTargetedLayoutV1  = "targeted-v1"
-	subscriberMarkerSuffix = ".subscriber-v1"
+	kafkaEventLayoutOption   = "kafka.event_layout"
+	kafkaTargetedLayoutV1    = "targeted-v1"
+	kafkaAuxPartitionsOption = "kafka.aux_partitions"
+	subscriberMarkerSuffix   = ".subscriber-v1"
 )
+
+// mainPartitions is the partition count of the main topic and of the
+// subscriber retry topics, which feed back into the main flow.
+func mainPartitions(topo transport.Topology) int32 {
+	if value, ok := topo.Options["kafka.partitions"].(int32); ok && value > 0 {
+		return value
+	}
+	return 1
+}
+
+// auxPartitions is the partition count of the DLQ and delay topics. Unset, it
+// equals mainPartitions, which keeps topologies created before the option
+// existed valid.
+func auxPartitions(topo transport.Topology) int32 {
+	if value, ok := topo.Options[kafkaAuxPartitionsOption].(int32); ok && value > 0 {
+		return value
+	}
+	return mainPartitions(topo)
+}
 
 func requireTargetedEventLayout(topology transport.Topology) error {
 	if topology.Kind != transport.EventTopology {
@@ -58,10 +78,7 @@ func (t *kafkaTransport) validateProvisionedSubscriber(ctx context.Context, topo
 	if err := t.validateEventLayout(ctx, topology); err != nil {
 		return err
 	}
-	partitions := int32(1)
-	if value, ok := topology.Options["kafka.partitions"].(int32); ok {
-		partitions = value
-	}
+	partitions := mainPartitions(topology)
 	privateTopic := t.privateReadyTopic(topology, group)
 	marker := t.subscriberMarkerTopic(topology, group)
 	if len(privateTopic) > 249 || len(marker) > 249 || !kafkaTopicName.MatchString(privateTopic) || !kafkaTopicName.MatchString(marker) {
@@ -148,10 +165,7 @@ func (t *kafkaTransport) registeredSubscriberTopics(ctx context.Context, topolog
 		if registryKey == "" {
 			continue
 		}
-		partitions := int32(1)
-		if value, ok := topology.Options["kafka.partitions"].(int32); ok {
-			partitions = value
-		}
+		partitions := mainPartitions(topology)
 		if err := t.validateSubscriberTopics(ctx, registryKey, privateTopic, topic, partitions); err != nil {
 			return nil, err
 		}

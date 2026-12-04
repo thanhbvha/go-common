@@ -10,7 +10,8 @@ import (
 
 // Config contains specific configurations for the Gin Adapter
 type Config struct {
-	// ContextSetup allows injecting additional data from Gin into the Context
+	// ContextSetup allows injecting additional data from Gin into the Context.
+	// Returning nil fails the request with 500, like graphql.Config.RequestSetup.
 	ContextSetup func(ctx context.Context, c *gin.Context) context.Context
 }
 
@@ -19,6 +20,10 @@ func NewHandler(coreHandler http.Handler, cfg Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if cfg.ContextSetup != nil {
 			newCtx := cfg.ContextSetup(c.Request.Context(), c)
+			if newCtx == nil {
+				c.AbortWithStatus(http.StatusInternalServerError)
+				return
+			}
 			c.Request = c.Request.WithContext(newCtx)
 		}
 

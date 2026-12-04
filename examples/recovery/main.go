@@ -6,12 +6,12 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
-	"github.com/thanhbvha/go-common/logger"
-	fiberlog "github.com/thanhbvha/go-common/logger/middleware/fiber"
-	panicrecovery "github.com/thanhbvha/go-common/recovery"
-	"github.com/thanhbvha/go-common/utils/ctxkey"
-	"github.com/thanhbvha/go-common/utils/graceful"
-	fibermw "github.com/thanhbvha/go-common/web/middleware/fiber"
+	"github.com/thanhbvha/go-common/v2/logger"
+	fiberlog "github.com/thanhbvha/go-common/v2/logger/middleware/fiber"
+	panicrecovery "github.com/thanhbvha/go-common/v2/recovery"
+	"github.com/thanhbvha/go-common/v2/utils/ctxkey"
+	"github.com/thanhbvha/go-common/v2/utils/graceful"
+	fibermw "github.com/thanhbvha/go-common/v2/web/middleware/fiber"
 )
 
 func main() {

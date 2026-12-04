@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/registry"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	commonkafka "github.com/thanhbvha/go-common/kafka"
+	"github.com/thanhbvha/go-common/v2/eventbus/registry"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	commonkafka "github.com/thanhbvha/go-common/v2/kafka"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -37,6 +37,7 @@ type kafkaTransport struct {
 	cl            *kgo.Client
 	adm           kafkaAdmin
 	factory       *commonkafka.NativeClientFactory
+	conn          *transport.ConnectionInfo // nil when the connection settings are unknown
 	producerOwned bool
 	producer      recordProducer
 	producerErr   error
@@ -79,7 +80,9 @@ func NewWithClient(client *commonkafka.Client) (transport.Transport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kafka: create client factory: %w", err)
 	}
-	return newKafkaTransport(base, factory, false), nil
+	t := newKafkaTransport(base, factory, false)
+	t.conn = connectionInfo(cfg)
+	return t, nil
 }
 
 // NewWithConfig creates a self-contained transport from cfg. All Kafka clients
@@ -97,7 +100,9 @@ func NewWithConfig(cfg commonkafka.Config) (transport.Transport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kafka: create producer: %w", err)
 	}
-	return newKafkaTransport(producer, factory, true), nil
+	t := newKafkaTransport(producer, factory, true)
+	t.conn = connectionInfo(cfg)
+	return t, nil
 }
 
 func newKafkaTransport(base *kgo.Client, factory *commonkafka.NativeClientFactory, producerOwned bool) *kafkaTransport {
@@ -161,16 +166,17 @@ func (t *kafkaTransport) EnsureTopology(ctx context.Context, topo transport.Topo
 		return err
 	}
 	main := t.mainTopic(topo)
-	dlq := t.dlqTopic(topo)
-	topics := []string{main, dlq}
+	// Auxiliary topics (DLQ, delay tiers) may have their own partition count.
+	auxTopics := []string{t.dlqTopic(topo)}
 	if topologyDelayEnabled(topo) {
 		for _, tier := range delayTiers {
-			topics = append(topics, t.delayTopic(topo, tier))
+			auxTopics = append(auxTopics, t.delayTopic(topo, tier))
 			if topo.Kind == transport.EventTopology {
-				topics = append(topics, t.targetedDelayTopic(topo, tier))
+				auxTopics = append(auxTopics, t.targetedDelayTopic(topo, tier))
 			}
 		}
 	}
+	topics := append([]string{main}, auxTopics...)
 	lockTopic := t.dlqAdminLockTopic(topo)
 	controlTopics := []string{lockTopic}
 	layoutTopic := ""
@@ -179,10 +185,7 @@ func (t *kafkaTransport) EnsureTopology(ctx context.Context, topo transport.Topo
 		controlTopics = append(controlTopics, layoutTopic)
 	}
 
-	partitions := int32(1)
-	if val, ok := topo.Options["kafka.partitions"].(int32); ok && val > 0 {
-		partitions = val
-	}
+	partitions, aux := mainPartitions(topo), auxPartitions(topo)
 
 	replFactor := int16(1)
 	if val, ok := topo.Options["kafka.replication_factor"].(int16); ok && val > 0 {
@@ -192,13 +195,20 @@ func (t *kafkaTransport) EnsureTopology(ctx context.Context, topo transport.Topo
 	configs := topicConfigs(topo)
 	kadmConfigs := pointerConfigs(configs)
 
-	resp, err := t.adm.CreateTopics(ctx, partitions, replFactor, kadmConfigs, topics...)
-	if err != nil {
-		return fmt.Errorf("kafka EnsureTopology fatal: %w", err)
+	// One call when the counts match (the default), as before the aux option.
+	groups := []partitionGroup{{partitions: partitions, topics: topics}}
+	if aux != partitions {
+		groups = []partitionGroup{{partitions: partitions, topics: []string{main}}, {partitions: aux, topics: auxTopics}}
 	}
-	for _, tr := range resp {
-		if tr.Err != nil && !errors.Is(tr.Err, kerr.TopicAlreadyExists) {
-			return fmt.Errorf("kafka EnsureTopology CreateTopic error for %q: %w", tr.Topic, tr.Err)
+	for _, group := range groups {
+		resp, err := t.adm.CreateTopics(ctx, group.partitions, replFactor, kadmConfigs, group.topics...)
+		if err != nil {
+			return fmt.Errorf("kafka EnsureTopology fatal: %w", err)
+		}
+		for _, tr := range resp {
+			if tr.Err != nil && !errors.Is(tr.Err, kerr.TopicAlreadyExists) {
+				return fmt.Errorf("kafka EnsureTopology CreateTopic error for %q: %w", tr.Topic, tr.Err)
+			}
 		}
 	}
 	controlResp, err := t.adm.CreateTopics(ctx, 1, replFactor, kadmConfigs, controlTopics...)
@@ -219,8 +229,10 @@ func (t *kafkaTransport) EnsureTopology(ctx context.Context, topo transport.Topo
 			return err
 		}
 	}
-	if err := t.validateRelatedTopicPartitions(ctx, topics, partitions); err != nil {
-		return err
+	for _, group := range groups {
+		if err := t.validateRelatedTopicPartitions(ctx, group.topics, group.partitions); err != nil {
+			return err
+		}
 	}
 	if err := t.reconcileRelatedTopicConfigs(ctx, append(topics, controlTopics...), replFactor, configs); err != nil {
 		return err
@@ -247,6 +259,12 @@ func (t *kafkaTransport) EnsureTopology(ctx context.Context, topo transport.Topo
 	}
 
 	return nil
+}
+
+// partitionGroup is a set of topics that share one partition count.
+type partitionGroup struct {
+	partitions int32
+	topics     []string
 }
 
 func topicConfigs(topo transport.Topology) map[string]string {
@@ -294,10 +312,7 @@ func (t *kafkaTransport) EnsureSubscription(ctx context.Context, sub transport.S
 	if len(topic) > 249 || !kafkaTopicName.MatchString(topic) {
 		return fmt.Errorf("kafka: subscriber produces invalid private retry topic name %q", topic)
 	}
-	partitions := int32(1)
-	if value, ok := sub.Topology.Options["kafka.partitions"].(int32); ok {
-		partitions = value
-	}
+	partitions := mainPartitions(sub.Topology)
 	replicationFactor := int16(1)
 	if value, ok := sub.Topology.Options["kafka.replication_factor"].(int16); ok {
 		replicationFactor = value
@@ -531,7 +546,7 @@ func mainConsumerOptions(topics []string, group string, topo transport.Topology)
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topics...),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-		kgo.BlockRebalanceOnPoll(), // Bug K1 mitigation
+		kgo.BlockRebalanceOnPoll(), // keep the assignment valid until a polled batch is dispatched
 	}
 	return append(opts, topologyFetchOptions(topo)...)
 }

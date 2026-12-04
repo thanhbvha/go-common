@@ -33,6 +33,11 @@ func (w *ResponseWriter) WriteHeader(statusCode int) {
 	if w.committed {
 		return
 	}
+	// Informational responses (e.g. 103 Early Hints) are not final; 101 is.
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
 	w.statusCode = statusCode
 	w.committed = true
 	w.ResponseWriter.WriteHeader(statusCode)

@@ -37,8 +37,8 @@ go run ./examples/grpc/cmd/server -config examples/grpc/server.local.yaml
 go run ./examples/grpc/cmd/client -config examples/grpc/client.local.yaml -scenario basic
 ```
 
-Use `-scenario errors`, `health`, `watch`, or `deadline -timeout 100ms` for the other
-flows. The local server config enables demonstration error/panic endpoints. Stop
+Use `-scenario errors`, `mapped`, `health`, `watch`, or `deadline -timeout 100ms` for
+the other flows. The local server config enables demonstration error/panic endpoints. Stop
 with Ctrl+C. No environment token is needed for these private files. A nonempty
 `GRPC_DEMO_TOKEN` overrides the YAML token; clear a stale value in both terminals
 if it differs.
@@ -71,9 +71,9 @@ server process rather than the `go run` wrapper.
 ## Configuration: YAML or environment
 
 Both servers share the same `ParseServer` and YAML/env schema. The client has its
-own schema. The loader uses repository `config.Load(config.DefaultOptions(), ...)`
-with `AutomaticEnv` enabled, plus explicit Viper field binding for keys absent from
-YAML and environment-only deployments.
+own schema. The loader uses repository `config.Load(config.DefaultOptions(), ...)`;
+the config package itself binds tagged fields that are absent from YAML, including
+environment-only deployments.
 
 Precedence: **explicit CLI flags > process environment > YAML > defaults**.
 Nonempty `GRPC_DEMO_TOKEN` is a special shared override above command-specific
@@ -250,18 +250,21 @@ authorization, plus managed PKI/rotation.
 | --- | --- | --- |
 | `basic` | Unary Echo, then EchoStream | Unary success; three stream messages and EOF |
 | `errors` | Validation, business error, panic, post-panic Echo, invalid stream | InvalidArgument, InvalidArgument, Internal, success, InvalidArgument |
+| `mapped` | `ClientConfig.MapErrors`: business error, then panic | `xerrors.CustomError` code `DEMO_INVALID` with HTTP 400 (status still InvalidArgument), then a mapped 500 `Internal` |
 | `deadline` | Configured unary timeout, then shorter caller deadline | DeadlineExceeded for both |
 | `health` | Health.Check for `echo.EchoService` | SERVING; nonzero exit when not ready |
 | `watch` | Health.Watch with a finite caller context | Status updates; ends after `-timeout` |
 
-`errors` requires server `-demo-errors`; deliberate error/panic endpoints are off
-by default. `deadline` requires `-timeout` below 5s because simulated work is capped
+`errors` and `mapped` require server `-demo-errors`; deliberate error/panic endpoints
+are off by default. Only the `mapped` scenario turns on `MapErrors`, so `errors` still
+shows plain gRPC statuses for comparison. `deadline` requires `-timeout` below 5s because simulated work is capped
 at 5s. Unexpected results exit nonzero. The client reuses/closes one connection;
 `NewClient` is lazy and connectivity/TLS are verified by RPCs. Unary timeout is
 connection configuration; streaming calls own a separate finite context.
 
-Server limits demonstrate native gRPC options: 64 KiB messages, 16 KiB headers,
-128 concurrent streams per connection, 10s handshake timeout. Handlers require a
+Server limits come from `DefaultServerConfig()` (16 KiB headers, 128 concurrent streams
+per connection, 10s handshake, keepalive) and the example tightens messages to 64 KiB
+with `cfg.MaxRecvMsgSize`/`MaxSendMsgSize`. Readiness uses `srv.SetReady(false/true)`. Handlers require a
 nonblank message <= 1024 characters, delay_ms <= 5000, count <= 10 (zero means three
 stream messages). Add global admission/rate limits for your real workload.
 
@@ -273,7 +276,7 @@ inside wrapper recovery/error mapping. Reflection is off unless `-reflection`.
 Standalone uses `signal.NotifyContext` plus `ServeContext`, with no global
 `utils/graceful` callbacks. Library `Serve()` owns signals; `ListenAndServe(ctx)`
 uses the caller context. See [gRPC lifecycle](../../grpc/README.md#lifecycle-and-graceful-shutdown)
-for migration from deprecated graceful APIs and forced-stop limitations.
+for forced-stop limitations.
 
 ## OpenTelemetry
 
@@ -303,6 +306,11 @@ go test -race -count=3 ./examples/grpc/internal/...
 go vet ./examples/grpc/... ./grpc/...
 ```
 
+The library's own examples (`grpc/example_test.go`, `grpc/interceptors/example_test.go`)
+are small, output-checked snippets for each feature: server defaults, `SetReady`,
+`MapErrors`, `ServiceConfig`, and each interceptor. Run them with
+`go test -run Example ./grpc/...`.
+
 Tests cover plaintext/TLS/mTLS, all scenarios, wrong-token rejection on
 unary/stream/health, missing mTLS client certificates, input/config validation,
 YAML/env/CLI precedence, env-only keys, zero-value overrides, safe config errors,
@@ -315,5 +323,12 @@ plugins on PATH:
 protoc --proto_path=examples/grpc --go_out=examples/grpc --go_opt=paths=source_relative --go-grpc_out=examples/grpc --go-grpc_opt=paths=source_relative proto/echo.proto
 ```
 
-The old single-main example has been replaced with separate commands. Library API
-details: [grpc/README.md](../../grpc/README.md).
+Library API details: [grpc/README.md](../../grpc/README.md).
+
+## Best Practices
+
+- Provide the shared token through the environment or a secret manager. Keep private `*.local.yaml` files out of Git.
+- Plaintext needs an explicit `-insecure` and a loopback address. Never disable certificate verification and never fall back to plaintext.
+- `certgen` certificates are development-only; production needs managed PKI and rotation.
+- The shared token is a single-principal demo: production needs real identity, expiry, revocation and per-method and tenant authorization.
+- Set explicit maximum message sizes, authenticate health and reflection or secure them separately, and honor cancellation in handlers.

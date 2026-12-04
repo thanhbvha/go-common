@@ -8,7 +8,7 @@ import (
 )
 
 func BenchmarkManagerValidateToken(b *testing.B) {
-	manager, err := NewManagerWithOptions(ManagerOptions{SecretKey: "jwt-secret-key-that-is-at-least-32-bytes"})
+	manager, err := NewManagerWithOptions(ManagerOptions{AllowUnboundTokens: true, SecretKey: "jwt-secret-key-that-is-at-least-32-bytes"})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func BenchmarkManagerValidateToken(b *testing.B) {
 }
 
 func BenchmarkGenericManagerVerifyToken(b *testing.B) {
-	manager, err := NewGenericManagerWithOptions(GenericManagerOptions[*benchmarkClaims]{
+	manager, err := NewGenericManagerWithOptions(GenericManagerOptions[*benchmarkClaims]{AllowUnboundTokens: true,
 		SecretKey:   "jwt-secret-key-that-is-at-least-32-bytes",
 		MaxLifetime: time.Hour,
 	})
@@ -62,7 +62,7 @@ type benchmarkClaims struct {
 }
 
 func BenchmarkEncryptedManagerValidateToken(b *testing.B) {
-	manager, err := NewEncryptedManagerWithOptions(EncryptedManagerOptions{
+	manager, err := NewEncryptedManagerWithOptions(EncryptedManagerOptions{AllowUnboundTokens: true,
 		SecretKey: "jwt-secret-key-that-is-at-least-32-bytes",
 		AESKey:    "01234567890123456789012345678901",
 	})

@@ -3,8 +3,8 @@ package redis
 import (
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 const (
@@ -33,7 +33,16 @@ func WithDLQMaxLen(maxLen int64) eventbus.TopologyOption {
 }
 
 // WithBatchSize sets the number of messages to fetch at once from Redis (XREADGROUP).
-// Default is 1. Increase for higher throughput if your processing is fast.
+// Default is 1: one round trip per message. The consumer reads
+// min(size, Concurrency+Prefetch) at a time, so it cannot exceed that.
+//
+// On loopback the default costs little; with network latency to Redis a larger
+// batch (for example 32) was measured at 1.6 to 1.9 times the throughput. A
+// larger batch means one consumer holds more messages in flight before settling
+// them. Under the production profile, leaving it unset with
+// Concurrency+Prefetch >= 4 produces the warning "redis.batch_size"; setting it
+// explicitly, even to 1, records the decision. See "Redis durability and
+// failover" in eventbus/reference/README.md for the measurements.
 func WithBatchSize(size int64) eventbus.TopologyOption {
 	return eventbus.WithOption("redis.batch_size", size)
 }

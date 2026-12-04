@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thanhbvha/go-common/logger"
-	"github.com/thanhbvha/go-common/telemetry"
+	"github.com/thanhbvha/go-common/v2/logger"
+	"github.com/thanhbvha/go-common/v2/telemetry"
 )
 
 const maxMessageBytes = 64 << 10
@@ -87,7 +87,7 @@ func ParseClient(args []string) (ClientOptions, error) {
 	fs := flag.NewFlagSet("client", flag.ContinueOnError)
 	o.flags(fs)
 	fs.StringVar(&o.Target, "target", o.Target, "gRPC target; resolver URIs supported with TLS")
-	fs.StringVar(&o.Scenario, "scenario", o.Scenario, "basic|errors|deadline|health|watch")
+	fs.StringVar(&o.Scenario, "scenario", o.Scenario, "basic|errors|mapped|deadline|health|watch")
 	fs.StringVar(&o.Message, "message", o.Message, "message sent by basic scenario (not logged)")
 	fs.DurationVar(&o.Timeout, "timeout", o.Timeout, "unary timeout and finite stream lifetime")
 	if err := parseConfiguration(fs, args, "GRPC_CLIENT", &o); err != nil {
@@ -97,7 +97,7 @@ func ParseClient(args []string) (ClientOptions, error) {
 		return o, errors.New("timeout must be positive")
 	}
 	switch o.Scenario {
-	case "basic", "errors", "deadline", "health", "watch":
+	case "basic", "errors", "mapped", "deadline", "health", "watch":
 	default:
 		return o, errors.New("unknown scenario")
 	}
@@ -146,9 +146,12 @@ func initTelemetryProvider(ctx context.Context, service string, o CommonOptions)
 	cfg.Endpoint = o.OTLPEndpoint
 	cfg.Insecure = o.OTLPInsecure
 	cfg.SamplingRate = 0.1
-	tel, err := telemetry.Init(ctx, cfg)
+	tel, err := telemetry.New(ctx, cfg)
 	if err != nil {
 		return nil, errors.New("telemetry initialization failed")
+	}
+	if err := tel.InstallGlobal(); err != nil {
+		return nil, errors.Join(err, tel.Shutdown(context.WithoutCancel(ctx)))
 	}
 	return tel.Shutdown, nil
 }

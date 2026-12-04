@@ -12,9 +12,11 @@
 package response
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 
-	"github.com/thanhbvha/go-common/xerrors"
+	"github.com/thanhbvha/go-common/v2/xerrors"
 )
 
 const internalErrorMessage = "An unexpected internal error occurred"
@@ -54,12 +56,31 @@ func NewSuccess(data any, requestID string) Response {
 	return Response{Code: 0, Message: "Success", Data: data, RequestID: requestID}
 }
 
-// NewError creates a standard error payload used by response adapters.
-func NewError(statusCode int, message, requestID string) Response {
-	if statusCode >= http.StatusInternalServerError {
-		message = internalErrorMessage
+// NewError creates the same error payload as NewHTTPError, deriving Status from
+// the HTTP status text (404 -> "NOT_FOUND").
+func NewError(statusCode int, message, requestID string) ErrorResponse {
+	return NewHTTPError(statusCode, statusName(statusCode), message, requestID)
+}
+
+func statusName(code int) string {
+	if code == http.StatusInternalServerError {
+		return "INTERNAL_ERROR" // matches xerrors.ErrInternal
 	}
-	return Response{Code: statusCode, Message: message, RequestID: requestID}
+	name := strings.Map(func(r rune) rune {
+		switch {
+		case r == ' ' || r == '-':
+			return '_'
+		case r >= 'a' && r <= 'z':
+			return r - 'a' + 'A'
+		case r >= 'A' && r <= 'Z':
+			return r
+		}
+		return -1
+	}, http.StatusText(code))
+	if name == "" {
+		return "ERROR"
+	}
+	return name
 }
 
 // NewValidationError creates a standard validation error payload.
@@ -93,7 +114,10 @@ func NewPaginated[T any](items []T, totalRows int64, totalPages, page, size int,
 
 // NewHTTPError creates a transport-safe HTTP error payload.
 func NewHTTPError(statusCode int, status, message, requestID string) ErrorResponse {
-	if statusCode == http.StatusInternalServerError {
+	if statusCode < 400 || statusCode > 599 {
+		statusCode, status = http.StatusInternalServerError, "INTERNAL_ERROR"
+	}
+	if statusCode >= http.StatusInternalServerError {
 		message = internalErrorMessage
 	}
 	return ErrorResponse{
@@ -108,12 +132,11 @@ func NewHTTPError(statusCode int, status, message, requestID string) ErrorRespon
 // Unknown/internal errors never expose their raw message.
 func FromError(err error, requestID string) ErrorResponse {
 	if err == nil {
-		return NewHTTPError(http.StatusOK, "", "", requestID)
+		return ErrorResponse{Code: http.StatusOK, RequestID: requestID}
 	}
-	return NewHTTPError(
-		xerrors.HTTPStatusCode(err),
-		xerrors.GetCode(err),
-		err.Error(),
-		requestID,
-	)
+	var custom *xerrors.CustomError
+	if errors.As(err, &custom) && custom != nil {
+		return NewHTTPError(custom.HTTPStatus, custom.Code, custom.Message, requestID)
+	}
+	return NewHTTPError(http.StatusInternalServerError, "INTERNAL_ERROR", "", requestID)
 }

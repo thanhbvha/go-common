@@ -12,8 +12,8 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func delayedBackend(t *testing.T) (*redisTransport, *goredis.Client) {
@@ -28,7 +28,7 @@ func delayedBackend(t *testing.T) (*redisTransport, *goredis.Client) {
 	return backend, rc
 }
 
-// DS-25/80/82: no early delivery, bounded batch, unchanged durable envelope,
+// No early delivery, bounded batch, unchanged durable envelope,
 // and no trimming of an existing unprocessed destination backlog.
 func TestDelayedDispatchBoundedAndPreservesEnvelopes(t *testing.T) {
 	backend, rc := delayedBackend(t)
@@ -79,7 +79,7 @@ func TestDelayedDispatchBoundedAndPreservesEnvelopes(t *testing.T) {
 	}
 }
 
-// DS-81: independent scheduler instances share no process-local lock; the
+// Independent scheduler instances share no process-local lock; the
 // server-side script serializes ownership of each due source entry.
 func TestDelayedDispatchMultipleSweepers(t *testing.T) {
 	backend, rc := delayedBackend(t)

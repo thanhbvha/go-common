@@ -2,24 +2,15 @@
 package ginhealth
 
 import (
-	"net/http"
-
 	"github.com/gin-gonic/gin"
-	"github.com/thanhbvha/go-common/health"
+	"github.com/thanhbvha/go-common/v2/health"
 )
-
-func statusCode(r health.HealthResponse) int {
-	if r.Status == health.StatusOK {
-		return http.StatusOK
-	}
-	return http.StatusServiceUnavailable
-}
 
 // Handler handles GET /health for Gin.
 func Handler(c *health.Checker) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		r := c.CheckHealth(ctx.Request.Context())
-		ctx.JSON(statusCode(r), r)
+		ctx.JSON(r.HTTPStatus(), r)
 	}
 }
 
@@ -27,7 +18,7 @@ func Handler(c *health.Checker) gin.HandlerFunc {
 func ReadyHandler(c *health.Checker) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		r := c.CheckReadiness(ctx.Request.Context())
-		ctx.JSON(statusCode(r), r)
+		ctx.JSON(r.HTTPStatus(), r)
 	}
 }
 
@@ -35,6 +26,6 @@ func ReadyHandler(c *health.Checker) gin.HandlerFunc {
 func LiveHandler(c *health.Checker) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		r := c.CheckLiveness(ctx.Request.Context())
-		ctx.JSON(statusCode(r), r)
+		ctx.JSON(r.HTTPStatus(), r)
 	}
 }

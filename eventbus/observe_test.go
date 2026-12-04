@@ -8,7 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type runtimeTestMetrics struct {
@@ -83,17 +83,12 @@ func (b *observationTransport) Publish(_ context.Context, _ transport.Topology, 
 func (b *observationTransport) PublishAt(ctx context.Context, topo transport.Topology, msg transport.Message, _ time.Time) error {
 	return b.Publish(ctx, topo, msg)
 }
-func (b *observationTransport) Reserve(_ context.Context, _ string, ttl time.Duration) (bool, error) {
-	b.reserveTTL = ttl
-	return b.reserved, nil
-}
-func (*observationTransport) Release(context.Context, string) error { return nil }
-func (b *observationTransport) BeginPublication(_ context.Context, _ transport.Topology, _, _ string, ttl time.Duration) (transport.DedupeReservationState, error) {
+func (b *observationTransport) BeginPublicationWithResult(_ context.Context, _ transport.Topology, _, id string, ttl time.Duration) (transport.PublicationReservation, error) {
 	b.reserveTTL = ttl
 	if b.reserved {
-		return transport.DedupeReservationAcquired, nil
+		return transport.PublicationReservation{State: transport.DedupeReservationAcquired, MessageID: id}, nil
 	}
-	return transport.DedupeReservationPublished, nil
+	return transport.PublicationReservation{State: transport.DedupeReservationPublished, MessageID: "original"}, nil
 }
 func (*observationTransport) ConfirmPublication(context.Context, transport.Topology, string, string) error {
 	return nil
@@ -146,7 +141,7 @@ func (r *traceTestRecorder) RecordEvent(_ context.Context, name string, attrs ma
 	r.events = append(r.events, name+":"+attrs["outcome"])
 }
 
-// DS-41/44: all settlement kinds report failures and latency without claiming
+// All settlement kinds report failures and latency without claiming
 // completion. Success is recorded only after the subsequent confirmation.
 func TestRuntimeSettlementMetrics(t *testing.T) {
 	for _, kind := range []transport.DecisionKind{transport.DecisionAck, transport.DecisionRetry, transport.DecisionDeadLetter} {
@@ -160,11 +155,11 @@ func TestRuntimeSettlementMetrics(t *testing.T) {
 			defer e.cancel()
 			defer e.workerCancel()
 			d := &settlementTestDelivery{failures: 1}
-			e.settleDelivery(d, transport.Decision{Kind: kind}, "task", "synthetic-id")
+			e.settleDelivery(d, transport.Decision{Kind: kind}, MetricLabels{Kind: "task", Name: "task"}, "synthetic-id")
 			if len(m.complete) != 0 || len(m.settlements) != 1 || m.settlements[0] != kind.String()+":error" {
 				t.Fatal("failed settlement counted as complete or not observed")
 			}
-			e.settleDelivery(d, transport.Decision{Kind: kind}, "task", "synthetic-id")
+			e.settleDelivery(d, transport.Decision{Kind: kind}, MetricLabels{Kind: "task", Name: "task"}, "synthetic-id")
 			if len(m.complete) != 1 || m.complete[0] != kind.String() || m.settlements[1] != kind.String()+":success" {
 				t.Fatal("confirmation was not observed")
 			}

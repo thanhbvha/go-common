@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/examples/grpc/internal/devcert"
-	pb "github.com/thanhbvha/go-common/examples/grpc/proto"
+	"github.com/thanhbvha/go-common/v2/examples/grpc/internal/devcert"
+	pb "github.com/thanhbvha/go-common/v2/examples/grpc/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -77,10 +77,22 @@ func TestExampleScenarios(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			for _, scenario := range []string{"basic", "errors", "health", "watch", "deadline"} {
+			for _, scenario := range []string{"basic", "errors", "mapped", "health", "watch", "deadline"} {
 				t.Run(scenario, func(t *testing.T) {
 					o := clientOpts
 					o.Scenario = scenario
+					if scenario == "mapped" {
+						// MapErrors is fixed when the connection is built.
+						mappedConn, err := newClient(o, token, dialer)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer mappedConn.Close()
+						if err = runScenario(ctx, mappedConn, o); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
 					// Timeout is fixed at connection construction for unary calls. Watch owns its context.
 					if scenario == "watch" {
 						o.Timeout = 500 * time.Millisecond

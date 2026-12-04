@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/goccy/go-json"
-	"github.com/thanhbvha/go-common/eventbus"
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"encoding/json"
+	"github.com/thanhbvha/go-common/v2/eventbus"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 

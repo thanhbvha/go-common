@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 func TestConfigRejectsInvalidValues(t *testing.T) {
@@ -23,6 +24,16 @@ func TestConfigRejectsInvalidValues(t *testing.T) {
 		{name: "negative prefetch", mutate: func(c *Config) { c.Prefetch = -1 }},
 		{name: "negative max attempts", mutate: func(c *Config) { c.MaxAttempts = -1 }},
 		{name: "negative max payload bytes", mutate: func(c *Config) { c.MaxPayloadBytes = -1 }},
+		{name: "negative settle timeout", mutate: func(c *Config) { c.SettleTimeout = -1 }},
+		{name: "negative heartbeat timeout", mutate: func(c *Config) { c.HeartbeatTimeout = -1 }},
+		{name: "negative close timeout", mutate: func(c *Config) { c.CloseTimeout = -1 }},
+		{name: "negative publish timeout", mutate: func(c *Config) { c.PublishTimeout = -1 }},
+		{name: "negative dedupe ttl", mutate: func(c *Config) { c.DedupeTTL = -1 }},
+		{name: "negative dedupe cleanup timeout", mutate: func(c *Config) { c.DedupeCleanupTimeout = -1 }},
+		{name: "reconnect max below initial", mutate: func(c *Config) { c.Reconnect = ReconnectConfig{Initial: time.Minute, Max: time.Second} }},
+		{name: "reconnect factor below one", mutate: func(c *Config) { c.Reconnect.Factor = 0.5 }},
+		{name: "reconnect negative initial", mutate: func(c *Config) { c.Reconnect.Initial = -1 }},
+		{name: "reconnect NaN factor", mutate: func(c *Config) { c.Reconnect.Factor = math.NaN() }},
 	}
 
 	for _, tt := range tests {
@@ -149,10 +160,16 @@ func TestTopologyOptionsAreStrictlyValidated(t *testing.T) {
 		{name: "negative rate", opts: []TopologyOption{WithRateLimit(-1, 1)}},
 		{name: "zero rate burst", opts: []TopologyOption{WithRateLimit(1, 0)}},
 		{name: "wrong rate type", opts: []TopologyOption{WithOption("eventbus.rate_limit", "fast")}},
+		{name: "NaN rate", opts: []TopologyOption{WithRateLimit(math.NaN(), 1)}},
+		{name: "+Inf rate", opts: []TopologyOption{WithRateLimit(math.Inf(1), 1)}},
+		{name: "-Inf rate", opts: []TopologyOption{WithRateLimit(math.Inf(-1), 1)}},
 		{name: "zero ordering key concurrency", opts: []TopologyOption{WithOrderingKeyConcurrency(0)}},
 		{name: "negative ordering key concurrency", opts: []TopologyOption{WithOrderingKeyConcurrency(-1)}},
 		{name: "zero max payload bytes", opts: []TopologyOption{WithMaxPayloadBytes(0)}},
 		{name: "negative max payload bytes", opts: []TopologyOption{WithMaxPayloadBytes(-1)}},
+		{name: "zero process timeout", opts: []TopologyOption{WithProcessTimeout(0)}},
+		{name: "negative process timeout", opts: []TopologyOption{WithProcessTimeout(-time.Second)}},
+		{name: "wrong process timeout type", opts: []TopologyOption{WithOption("eventbus.process_timeout", 5)}},
 		{name: "nil option", opts: []TopologyOption{nil}},
 		{name: "empty option key", opts: []TopologyOption{WithOption("", 1)}},
 		{name: "unknown core option", opts: []TopologyOption{WithOption("eventbus.unknown", 1)}},

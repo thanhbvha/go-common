@@ -5,11 +5,10 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"github.com/thanhbvha/go-common/foundation"
-	grpcadapter "github.com/thanhbvha/go-common/foundation/adapter/grpc"
-	common "github.com/thanhbvha/go-common/grpc"
-	"github.com/thanhbvha/go-common/logger"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"github.com/thanhbvha/go-common/v2/foundation"
+	grpcadapter "github.com/thanhbvha/go-common/v2/foundation/adapter/grpc"
+	common "github.com/thanhbvha/go-common/v2/grpc"
+	"github.com/thanhbvha/go-common/v2/logger"
 )
 
 // exampleDependency represents a database/broker initialized before serving.
@@ -98,8 +97,7 @@ func newFoundationApp(o ServerOptions, srv *common.Server, dependency *exampleDe
 		if err := bind(ctx); err != nil {
 			return errors.New("gRPC listener startup failed")
 		}
-		srv.Health.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-		srv.Health.SetServingStatus(serviceName, healthpb.HealthCheckResponse_SERVING)
+		srv.SetReady(true)
 		logger.Info("Foundation gRPC ready", "address", o.Address, "tls", !o.Insecure)
 		return nil
 	}

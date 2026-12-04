@@ -210,10 +210,13 @@ type Message struct {
 type DeadLetter struct {
 	// ID is the transport-assigned administrative record identifier. It is
 	// stable for the lifetime of the DLQ record and is used for requeue.
-	ID             string
-	Message        Message
-	Reason         string
-	LastError      string
+	ID        string
+	Message   Message
+	Reason    string
+	LastError string
+	// Detail is the Redactor output stored with the record, or empty. It is only
+	// present when the application enabled Config.DLQErrorDetail.
+	Detail         string
 	Attempts       int
 	FailedAt       time.Time
 	Source         string
@@ -282,22 +285,6 @@ type CursorDLQAdmin interface {
 	ListPage(ctx context.Context, topology Topology, cursor string, limit int) (DLQPage, error)
 }
 
-// Deduper provides an interface for deduplication if the transport natively supports it.
-type Deduper interface {
-	// Reserve attempts to acquire a lock for the given dedupe key.
-	// Returns true if acquired, false if it already exists.
-	Reserve(ctx context.Context, dedupeKey string, ttl time.Duration) (bool, error)
-	// Release removes the lock, allowing the key to be used again (e.g., if publish fails).
-	Release(ctx context.Context, dedupeKey string) error
-}
-
-// TopologyDeduper scopes reservations to namespace, topology kind and name.
-// The engine prefers this interface over the legacy Deduper when available.
-type TopologyDeduper interface {
-	ReserveTopology(ctx context.Context, topology Topology, key string, ttl time.Duration) (bool, error)
-	ReleaseTopology(ctx context.Context, topology Topology, key string) error
-}
-
 // DedupeReservationState is the durable state observed when beginning a
 // publication protected by a dedupe key.
 type DedupeReservationState uint8
@@ -308,15 +295,6 @@ const (
 	DedupeReservationPending
 )
 
-// PublicationDeduper distinguishes an unconfirmed reservation from proof that
-// a prior publication was durably accepted. reservationID must uniquely own an
-// acquired reservation; confirm/abort must not mutate another owner's state.
-type PublicationDeduper interface {
-	BeginPublication(ctx context.Context, topology Topology, key, reservationID string, ttl time.Duration) (DedupeReservationState, error)
-	ConfirmPublication(ctx context.Context, topology Topology, key, reservationID string) error
-	AbortPublication(ctx context.Context, topology Topology, key, reservationID string) error
-}
-
 // PublicationReservation includes the logical message ID owned by the durable
 // reservation. Published duplicates return the original accepted message ID.
 type PublicationReservation struct {
@@ -324,8 +302,10 @@ type PublicationReservation struct {
 	MessageID string
 }
 
-// PublicationDeduperWithResult exposes stable publication identity without
-// changing the legacy PublicationDeduper contract.
+// PublicationDeduperWithResult distinguishes an unconfirmed reservation from
+// proof that a prior publication was durably accepted, and exposes the stable
+// identity of the original publication. reservationID must uniquely own an
+// acquired reservation; confirm/abort must not mutate another owner's state.
 type PublicationDeduperWithResult interface {
 	BeginPublicationWithResult(ctx context.Context, topology Topology, key, reservationID string, ttl time.Duration) (PublicationReservation, error)
 	ConfirmPublication(ctx context.Context, topology Topology, key, reservationID string) error
@@ -397,8 +377,12 @@ type Decision struct {
 	// metadata instead of rendering Cause. Empty values normalize to
 	// "delivery_error" for direct transport callers.
 	ErrorCode string
-	Attempts  int
-	FailedAt  time.Time
+	// Detail is an optional operator-facing description already produced by the
+	// application's Redactor and bounded by SanitizeDLQDetail. Drivers store it
+	// verbatim and never derive it from Cause. Empty means none.
+	Detail   string
+	Attempts int
+	FailedAt time.Time
 }
 
 // SettlementGuard provides the shared single-use state machine for drivers.
@@ -493,7 +477,7 @@ type Closer interface {
 
 // Transport is the minimal interface every backend driver must implement.
 // Administrative and deduplication features are exposed through the optional
-// DLQAdmin, StatsReader, Deduper, and Pauser interfaces.
+// DLQAdmin, StatsReader, PublicationDeduperWithResult, and Pauser interfaces.
 type Transport interface {
 	Producer
 	Consumer

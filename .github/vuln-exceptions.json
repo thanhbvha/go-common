@@ -1,0 +1,18 @@
+{
+  "exceptions": [
+    {
+      "id": "GO-2026-6872",
+      "module": "github.com/labstack/echo/v4",
+      "reason": "Upstream advisory GHSA-246p-cpwv-v3jq lists echo/v4 as patched in v4.16.3 (this module uses v4.16.3), but the Go vulnerability database entry has no fixed version for echo/v4 and declares affected symbols only for echo/v5, so govulncheck cannot clear it.",
+      "approved": "2026-11-11",
+      "review_by": "2026-12-11"
+    },
+    {
+      "id": "GO-2026-6875",
+      "module": "github.com/labstack/echo/v4",
+      "reason": "Upstream advisory GHSA-99jh-6h7p-pp36 lists echo/v4 as patched in v4.16.3 (this module uses v4.16.3), but the Go vulnerability database entry has no fixed version for echo/v4 and declares affected symbols only for echo/v5, so govulncheck cannot clear it.",
+      "approved": "2026-11-11",
+      "review_by": "2026-12-11"
+    }
+  ]
+}

@@ -19,9 +19,16 @@ func MustCounter(name string, description string) metric.Int64Counter {
 	return counter
 }
 
-// MustHistogram creates a new float64 histogram (e.g. for latency). It panics on error.
-func MustHistogram(name string, description string) metric.Float64Histogram {
-	histogram, err := Meter().Float64Histogram(name, metric.WithDescription(description))
+// MustHistogram creates a float64 latency histogram in seconds, with second-scale
+// buckets (the SDK default buckets are millisecond-scale and would flatten
+// latencies). Later opts override the defaults. It panics on error.
+func MustHistogram(name string, description string, opts ...metric.Float64HistogramOption) metric.Float64Histogram {
+	defaults := []metric.Float64HistogramOption{
+		metric.WithDescription(description),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60),
+	}
+	histogram, err := Meter().Float64Histogram(name, append(defaults, opts...)...)
 	if err != nil {
 		panic(err)
 	}

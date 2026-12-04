@@ -10,7 +10,8 @@ import (
 
 // Config contains specific configurations for the Echo Adapter
 type Config struct {
-	// ContextSetup allows injecting additional data from Echo into the Context
+	// ContextSetup allows injecting additional data from Echo into the Context.
+	// Returning nil fails the request with 500, like graphql.Config.RequestSetup.
 	ContextSetup func(ctx context.Context, c echo.Context) context.Context
 }
 
@@ -20,6 +21,9 @@ func NewHandler(coreHandler http.Handler, cfg Config) echo.HandlerFunc {
 		req := c.Request()
 		if cfg.ContextSetup != nil {
 			newCtx := cfg.ContextSetup(req.Context(), c)
+			if newCtx == nil {
+				return echo.NewHTTPError(http.StatusInternalServerError)
+			}
 			req = req.WithContext(newCtx)
 			c.SetRequest(req)
 		}

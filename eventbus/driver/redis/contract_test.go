@@ -9,9 +9,9 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
-	buscontract "github.com/thanhbvha/go-common/eventbus/contracttest"
-	"github.com/thanhbvha/go-common/eventbus/transport"
-	transportcontract "github.com/thanhbvha/go-common/eventbus/transport/contracttest"
+	buscontract "github.com/thanhbvha/go-common/v2/eventbus/contracttest"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+	transportcontract "github.com/thanhbvha/go-common/v2/eventbus/transport/contracttest"
 )
 
 func TestRedisTransportContract(t *testing.T) {
@@ -112,9 +112,13 @@ func TestRedisBusContract(t *testing.T) {
 			return created
 		},
 		Topology: func(name string, kind transport.TopologyKind) transport.Topology {
-			return transport.Topology{Namespace: "redis-bus-contract", JobType: name, Kind: kind, Options: map[string]any{
+			topo := transport.Topology{Namespace: "redis-bus-contract", JobType: name, Kind: kind, Options: map[string]any{
 				"redis.block": 10 * time.Millisecond, "redis.ack_wait": time.Minute,
 			}}
+			if kind == transport.EventTopology {
+				WithEventLayoutTargeted()(&topo)
+			}
+			return topo
 		},
 		DispatchDue: func(ctx context.Context, tr transport.Transport, topo transport.Topology, now time.Time) (int64, error) {
 			return tr.(*redisTransport).dispatchDue(ctx, topo, now)
@@ -134,6 +138,7 @@ func TestRedisBusContract(t *testing.T) {
 			}
 		},
 		DurableRedelivery:        true,
+		SharedBroker:             true,
 		RepeatedReconnect:        true,
 		ReconnectSessionLifetime: 25 * time.Millisecond,
 	})

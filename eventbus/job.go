@@ -7,35 +7,36 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 )
 
 // Headers map for propagating tracing, metadata, etc.
 type Headers map[string]string
 
 // Envelope represents the internal wire format v3 for all jobs.
-// It uses json.RawMessage for the Payload to preserve large int64 precision (Bug C2).
+// It uses json.RawMessage for the Payload to preserve large int64 precision.
 type Envelope struct {
-	V           int             `json:"v"`            // version, always 3 for newly encoded messages
-	ID          string          `json:"id"`           // unique job ID
-	Kind        TopologyKind    `json:"kind"`         // task or event topology
-	Type        string          `json:"type"`         // job type name
-	Payload     json.RawMessage `json:"payload"`      // raw json payload
-	Attempt     int             `json:"attempt"`      // current attempt (1-indexed)
-	MaxAttempts int             `json:"max_attempts"` // total permitted handler executions
-	CreatedAt      int64   `json:"created_at"`                // creation time in unix milliseconds
-	RunAt          int64   `json:"run_at"`                    // scheduled run time in unix milliseconds
-	OrderingKey    string  `json:"ordering_key,omitempty"`    // optional broker partition/ordering key
-	ConcurrencyKey string  `json:"concurrency_key,omitempty"` // optional process-local admission key
-	DedupeKey      string  `json:"dedupe_key,omitempty"`      // optional deduplication key
-	DedupeTTL      int64   `json:"dedupe_ttl_ns,omitempty"`   // reservation lifetime in nanoseconds
-	Headers        Headers `json:"headers,omitempty"`         // optional headers (e.g. traceparent)
+	V              int             `json:"v"`                         // version, always 3 for newly encoded messages
+	ID             string          `json:"id"`                        // unique job ID
+	Kind           TopologyKind    `json:"kind"`                      // task or event topology
+	Type           string          `json:"type"`                      // job type name
+	Payload        json.RawMessage `json:"payload"`                   // raw json payload
+	Attempt        int             `json:"attempt"`                   // current attempt (1-indexed)
+	MaxAttempts    int             `json:"max_attempts"`              // total permitted handler executions
+	CreatedAt      int64           `json:"created_at"`                // creation time in unix milliseconds
+	RunAt          int64           `json:"run_at"`                    // scheduled run time in unix milliseconds
+	OrderingKey    string          `json:"ordering_key,omitempty"`    // optional broker partition/ordering key
+	ConcurrencyKey string          `json:"concurrency_key,omitempty"` // optional process-local admission key
+	DedupeKey      string          `json:"dedupe_key,omitempty"`      // optional deduplication key
+	DedupeTTL      int64           `json:"dedupe_ttl_ns,omitempty"`   // reservation lifetime in nanoseconds
+	Headers        Headers         `json:"headers,omitempty"`         // optional headers (e.g. traceparent)
 	legacy         bool
 }
 
 // Job is the public interface for handlers to access job context and payload.
 type Job struct {
-	env *Envelope
+	env             *Envelope
+	deliveryAttempt int // broker delivery count of this message, set by the engine
 }
 
 // ID returns the unique identifier for this job.
@@ -55,7 +56,7 @@ func (j *Job) MaxAttempts() int { return j.env.MaxAttempts }
 
 // Decode unmarshals the raw JSON payload into the provided value `v`.
 // Because we use json.RawMessage, large int64 IDs (>2^53) are decoded exactly
-// without float64 precision loss (Fixing Bug C2).
+// without float64 precision loss.
 func (j *Job) Decode(v any) error {
 	return json.Unmarshal(j.env.Payload, v)
 }
@@ -66,6 +67,36 @@ func (j *Job) Header(key string) string {
 		return ""
 	}
 	return j.env.Headers[key]
+}
+
+// CreatedAt returns when the message was first published. It is preserved across
+// retries. It is the zero time for a legacy v2 envelope, which carries none.
+func (j *Job) CreatedAt() time.Time { return millisToTime(j.env.CreatedAt) }
+
+// RunAt returns when this attempt was scheduled to run: the WithDelay/WithRunAt
+// time on the first attempt, the retry time on later ones. It is the zero time
+// when the message was due immediately.
+func (j *Job) RunAt() time.Time { return millisToTime(j.env.RunAt) }
+
+// DeliveryAttempt returns how many times the broker has delivered this message,
+// including the current one. It differs from Attempt, the logical attempt
+// counter, which only a handler failure advances: a redelivery after a crash,
+// lost lease or rebalance raises DeliveryAttempt without a new handler failure
+// (the engine raises the effective Attempt to match, so poison messages still
+// stop). It is whatever the driver reports and is not clamped. Redis, NATS and
+// Memory count broker deliveries; Kafka has no such counter and reports the
+// envelope attempt instead, so use it as a diagnostic, not across drivers.
+func (j *Job) DeliveryAttempt() int { return j.deliveryAttempt }
+
+// Headers returns a copy of the message headers (nil when there are none), so a
+// handler can read or edit it without touching the job.
+func (j *Job) Headers() Headers { return cloneHeaders(j.env.Headers) }
+
+func millisToTime(ms int64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
 }
 
 // JobOptions are used when enqueuing a job.

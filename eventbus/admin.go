@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 // TopologyRef explicitly selects a task or event topology for administration.
@@ -70,9 +70,7 @@ func (b *bus) TopologyStats(ctx context.Context, ref TopologyRef) (transport.Top
 	}
 	stats, err := guardValue(panicScopeAdmin, "topology stats", nil, func() (transport.TopologyStats, error) { return reader.Stats(ctx, topo) })
 	if err == nil {
-		if metrics, ok := b.cfg.Metrics.(RuntimeMetrics); ok {
-			safeRuntimeMetric(func() { metrics.ObserveStats(metricsName(ref.Name, ""), stats) })
-		}
+		b.engine.observeStats(MetricLabels{Kind: topo.Kind.String(), Name: ref.Name}, stats)
 	}
 	return stats, err
 }
@@ -95,9 +93,7 @@ func (b *bus) SubscriberStats(ctx context.Context, event, subscriber string) (tr
 		return reader.SubscriptionStats(ctx, transport.Subscription{Topology: topo, Group: subscriber})
 	})
 	if err == nil {
-		if metrics, ok := b.cfg.Metrics.(RuntimeMetrics); ok {
-			safeRuntimeMetric(func() { metrics.ObserveStats(metricsName(event, subscriber), stats) })
-		}
+		b.engine.observeStats(MetricLabels{Kind: topo.Kind.String(), Name: event, Group: subscriber}, stats)
 	}
 	return stats, err
 }
@@ -157,9 +153,15 @@ func (b *bus) RequeueDeadLetters(ctx context.Context, ref TopologyRef, ids []str
 	if !ok {
 		return fmt.Errorf("eventbus: DLQ requeue: %w", ErrNotSupported)
 	}
-	return guardError(panicScopeAdmin, "DLQ requeue", nil, func() error { return admin.Requeue(ctx, topo, ids) })
+	return b.adminAction(ctx, AdminOpRequeue, ref, int64(len(ids)), func() error {
+		return guardError(panicScopeAdmin, "DLQ requeue", nil, func() error { return admin.Requeue(ctx, topo, ids) })
+	})
 }
 
+// PurgeDeadLetters deletes every dead letter without confirmation.
+//
+// Deprecated: use PurgeDeadLettersConfirmedOf, which refuses to purge when the
+// count differs from the one the operator saw.
 func (b *bus) PurgeDeadLetters(ctx context.Context, ref TopologyRef) error {
 	release, err := b.engine.beginOperation()
 	if err != nil {
@@ -174,5 +176,7 @@ func (b *bus) PurgeDeadLetters(ctx context.Context, ref TopologyRef) error {
 	if !ok {
 		return fmt.Errorf("eventbus: DLQ purge: %w", ErrNotSupported)
 	}
-	return guardError(panicScopeAdmin, "DLQ purge", nil, func() error { return admin.Purge(ctx, topo) })
+	return b.adminAction(ctx, AdminOpPurge, ref, b.dlqCount(ctx, admin, topo), func() error {
+		return guardError(panicScopeAdmin, "DLQ purge", nil, func() error { return admin.Purge(ctx, topo) })
+	})
 }

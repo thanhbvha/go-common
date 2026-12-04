@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 type publicationDedupeTransport struct {
@@ -34,7 +34,7 @@ func (t *publicationDedupeTransport) Publish(context.Context, transport.Topology
 	return t.publishErr
 }
 
-func (t *publicationDedupeTransport) BeginPublication(_ context.Context, _ transport.Topology, _, reservationID string, _ time.Duration) (transport.DedupeReservationState, error) {
+func (t *publicationDedupeTransport) beginState(_ context.Context, _ transport.Topology, _, reservationID string, _ time.Duration) (transport.DedupeReservationState, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.state == 0 {
@@ -46,7 +46,7 @@ func (t *publicationDedupeTransport) BeginPublication(_ context.Context, _ trans
 }
 
 func (t *publicationDedupeTransport) BeginPublicationWithResult(ctx context.Context, topo transport.Topology, key, reservationID string, ttl time.Duration) (transport.PublicationReservation, error) {
-	state, err := t.BeginPublication(ctx, topo, key, reservationID, ttl)
+	state, err := t.beginState(ctx, topo, key, reservationID, ttl)
 	if err != nil {
 		return transport.PublicationReservation{}, err
 	}

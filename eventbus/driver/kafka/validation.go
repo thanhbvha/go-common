@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thanhbvha/go-common/eventbus/transport"
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
 )
 
 var kafkaTopicName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -24,7 +24,7 @@ func (t *kafkaTransport) ValidateTopology(topology transport.Topology) error {
 	}
 	for key, value := range topology.Options {
 		switch key {
-		case "kafka.partitions":
+		case "kafka.partitions", kafkaAuxPartitionsOption:
 			v, ok := value.(int32)
 			if !ok || v <= 0 {
 				return fmt.Errorf("kafka: %s must be a positive int32", key)

@@ -3,7 +3,7 @@ package eventbus
 import (
 	"fmt"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	"github.com/google/uuid"
 )
 
@@ -89,7 +89,28 @@ func (c *Codec) buildEnvelope(kind TopologyKind, jobType string, payload any, ma
 
 // Decode parses v3 envelopes and normalizes legacy v2 envelopes to v3
 // attempt semantics.
+//
+// The common case (a valid v3 envelope) takes one pass. Anything else takes
+// the two-pass path that first reads only the version, so the result and the
+// error text for every input are exactly what they were before the fast path
+// (TestDecodeMatchesReference pins that against a copy of the old code).
 func (c *Codec) Decode(data []byte) (*Envelope, error) {
+	var env Envelope
+	if err := json.Unmarshal(data, &env); err == nil {
+		switch env.V {
+		case 2:
+			return decodeLegacy(data)
+		default:
+			return checkVersion(&env)
+		}
+	}
+	// Syntax and type errors: re-run the original path so the version is read
+	// first and the error comes from the same struct as before.
+	return decodeSlow(data)
+}
+
+// decodeSlow is the original two-pass decoder.
+func decodeSlow(data []byte) (*Envelope, error) {
 	var version struct {
 		V int `json:"v"`
 	}
@@ -97,26 +118,33 @@ func (c *Codec) Decode(data []byte) (*Envelope, error) {
 		return nil, fmt.Errorf("failed to decode envelope: %w", err)
 	}
 	if version.V == 2 {
-		var legacy struct {
-			Envelope
-			MaxRetry int `json:"max_retry"`
-		}
-		if err := json.Unmarshal(data, &legacy); err != nil {
-			return nil, fmt.Errorf("failed to decode envelope: %w", err)
-		}
-		legacy.V = 3
-		legacy.Kind = TaskTopology
-		legacy.Attempt++
-		legacy.MaxAttempts = max(legacy.MaxRetry, 1)
-		legacy.legacy = true
-		return &legacy.Envelope, nil
+		return decodeLegacy(data)
 	}
 
 	var env Envelope
 	if err := json.Unmarshal(data, &env); err != nil {
 		return nil, fmt.Errorf("failed to decode envelope: %w", err)
 	}
+	return checkVersion(&env)
+}
 
+func decodeLegacy(data []byte) (*Envelope, error) {
+	var legacy struct {
+		Envelope
+		MaxRetry int `json:"max_retry"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, fmt.Errorf("failed to decode envelope: %w", err)
+	}
+	legacy.V = 3
+	legacy.Kind = TaskTopology
+	legacy.Attempt++
+	legacy.MaxAttempts = max(legacy.MaxRetry, 1)
+	legacy.legacy = true
+	return &legacy.Envelope, nil
+}
+
+func checkVersion(env *Envelope) (*Envelope, error) {
 	switch env.V {
 	case 3:
 		if env.Attempt < 1 {
@@ -128,6 +156,5 @@ func (c *Codec) Decode(data []byte) (*Envelope, error) {
 	default:
 		return nil, fmt.Errorf("unsupported envelope version: %d", env.V)
 	}
-
-	return &env, nil
+	return env, nil
 }

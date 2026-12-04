@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
-	"time"
 
-	pb "github.com/thanhbvha/go-common/examples/grpc/proto"
-	common "github.com/thanhbvha/go-common/grpc"
-	"github.com/thanhbvha/go-common/logger"
+	pb "github.com/thanhbvha/go-common/v2/examples/grpc/proto"
+	common "github.com/thanhbvha/go-common/v2/grpc"
+	"github.com/thanhbvha/go-common/v2/logger"
 	"google.golang.org/grpc"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func newServer(o ServerOptions, token string) (*common.Server, error) {
@@ -18,21 +16,20 @@ func newServer(o ServerOptions, token string) (*common.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := common.DefaultServerConfig
+	cfg := common.DefaultServerConfig()
 	cfg.Credentials = creds
 	cfg.EnableTelemetry = o.OTLPEndpoint != ""
 	cfg.EnableReflection = o.Reflection
 	cfg.ShutdownTimeout = o.ShutdownTimeout
+	// Stricter than the 4 MiB default: the echo payload is tiny.
+	cfg.MaxRecvMsgSize, cfg.MaxSendMsgSize = maxMessageBytes, maxMessageBytes
 	srv := common.NewServer(cfg,
-		grpc.MaxRecvMsgSize(maxMessageBytes), grpc.MaxSendMsgSize(maxMessageBytes),
-		grpc.MaxHeaderListSize(16<<10), grpc.MaxConcurrentStreams(128),
-		grpc.ConnectionTimeout(10*time.Second),
 		grpc.ChainUnaryInterceptor(unaryAuth(token)),
 		grpc.ChainStreamInterceptor(streamAuth(token)),
 	)
 	pb.RegisterEchoServiceServer(srv.Server, &echoService{demoErrors: o.DemoErrors})
-	srv.Health.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
-	srv.Health.SetServingStatus(serviceName, healthpb.HealthCheckResponse_NOT_SERVING)
+	// Sets the server ("") and every registered service NOT_SERVING until ready.
+	srv.SetReady(false)
 	return srv, nil
 }
 
@@ -65,8 +62,7 @@ func RunServer(ctx context.Context, o ServerOptions) (result error) {
 			return
 		}
 		// Replace this simulation with database/broker initialization as appropriate.
-		srv.Health.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-		srv.Health.SetServingStatus(serviceName, healthpb.HealthCheckResponse_SERVING)
+		srv.SetReady(true)
 		logger.Info("gRPC dependencies ready")
 	}()
 	logger.Info("gRPC example listening", "address", lis.Addr().String(), "tls", !o.Insecure, "reflection", o.Reflection)

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goccy/go-json"
+	"encoding/json"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -29,41 +29,70 @@ type RevocationChecker interface {
 }
 
 // ManagerOptions configures standard JWT issuance and validation.
+//
+// Issuer and Audience are required so a token minted for one service or
+// purpose cannot be replayed against another that shares a key. Set
+// AllowUnboundTokens only for a single-purpose deployment that accepts that.
+// RevocationBySession makes the Revocation checker receive UserInfo.SessionID
+// (for example a RedisSessionStore) instead of the per-token jti.
 type ManagerOptions struct {
-	SecretKey         string
-	SigningKeys       KeyProvider
-	Revocation        RevocationChecker
-	Issuer            string
-	Audience          []string
-	Leeway            time.Duration
-	MaxLifetime       time.Duration
-	Clock             Clock
-	MaxTokenSize      int
-	MaxPayloadSize    int
-	AllowLegacyClaims bool
+	SecretKey           string
+	SigningKeys         KeyProvider
+	Revocation          RevocationChecker
+	RevocationBySession bool
+	Issuer              string
+	Audience            []string
+	AllowUnboundTokens  bool
+	Leeway              time.Duration
+	MaxLifetime         time.Duration
+	Clock               Clock
+	MaxTokenSize        int
+	MaxPayloadSize      int
 }
 
 // EncryptedManagerOptions configures encrypted JWT issuance and validation.
+// Issuer, Audience and RevocationBySession behave as in ManagerOptions.
+//
+// SigningKeys may hold RS256, ES256 or EdDSA keys (see KeyMaterial): the
+// issuer holds the private key, and a service that only reads tokens holds the
+// public key plus the AES key. It can decrypt payloads but cannot sign, so it
+// cannot mint a token that another service would accept. Public-key encryption
+// of the payload (JWE) is not supported: whoever may read a payload needs the
+// AES key.
+//
+// Payloads use AES-GCM with random 96-bit nonces: a process refuses to
+// encrypt with one key more than 2^32 times (ErrKeyUsageExceeded). The count is
+// per process, so rotate EncryptionKeys often enough that the whole fleet stays
+// below that figure.
 type EncryptedManagerOptions struct {
-	SecretKey         string
-	AESKey            string
-	SigningKeys       KeyProvider
-	EncryptionKeys    KeyProvider
-	Revocation        RevocationChecker
-	AADPolicy         AADPolicy
-	Issuer            string
-	Audience          []string
-	Leeway            time.Duration
-	MaxLifetime       time.Duration
-	Clock             Clock
-	MaxTokenSize      int
-	MaxPayloadSize    int
-	AllowLegacyClaims bool
+	SecretKey           string
+	AESKey              string
+	SigningKeys         KeyProvider
+	EncryptionKeys      KeyProvider
+	Revocation          RevocationChecker
+	RevocationBySession bool
+	AADPolicy           AADPolicy
+	Issuer              string
+	Audience            []string
+	AllowUnboundTokens  bool
+	Leeway              time.Duration
+	MaxLifetime         time.Duration
+	Clock               Clock
+	MaxTokenSize        int
+	MaxPayloadSize      int
 }
 
-func normalizeTokenOptions(issuer string, audience []string, leeway, maxLifetime time.Duration, clock Clock) (string, []string, time.Duration, time.Duration, Clock, error) {
+func normalizeTokenOptions(issuer string, audience []string, leeway, maxLifetime time.Duration, clock Clock, allowUnbound bool) (string, []string, time.Duration, time.Duration, Clock, error) {
 	if leeway < 0 || maxLifetime < 0 {
 		return "", nil, 0, 0, nil, ErrInvalidDuration
+	}
+	if !allowUnbound && (strings.TrimSpace(issuer) == "" || len(audience) == 0) {
+		return "", nil, 0, 0, nil, ErrIssuerAudienceRequired
+	}
+	for _, expected := range audience {
+		if strings.TrimSpace(expected) == "" {
+			return "", nil, 0, 0, nil, ErrIssuerAudienceRequired
+		}
 	}
 	if clock == nil {
 		clock = time.Now
@@ -71,9 +100,30 @@ func normalizeTokenOptions(issuer string, audience []string, leeway, maxLifetime
 	return issuer, append([]string(nil), audience...), leeway, maxLifetime, clock, nil
 }
 
-func parserOptions(issuer string, audience []string, leeway time.Duration, clock Clock) []jwt.ParserOption {
+// validateSessionBinding rejects RevocationBySession without a checker, which
+// would silently disable revocation.
+func validateSessionBinding(bySession bool, checker RevocationChecker) error {
+	if bySession && checker == nil {
+		return ErrSessionBindingNeedsRevocation
+	}
+	return nil
+}
+
+// revocationID returns what the RevocationChecker is asked about: the token's
+// jti, or the session ID the token is bound to.
+func revocationID(bySession bool, sessionID, jti string) (string, error) {
+	if !bySession {
+		return jti, nil
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return "", ErrInvalidToken
+	}
+	return sessionID, nil
+}
+
+func parserOptions(issuer string, audience []string, leeway time.Duration, clock Clock, methods []string) []jwt.ParserOption {
 	options := []jwt.ParserOption{
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithValidMethods(methods),
 		jwt.WithTimeFunc(clock),
 		jwt.WithExpirationRequired(),
 		jwt.WithIssuedAt(),
@@ -108,12 +158,11 @@ func newTokenID() (string, error) {
 	return hex.EncodeToString(value), nil
 }
 
-func validateUserClaims(user UserInfo, claims jwt.RegisteredClaims, maxLifetime time.Duration, allowLegacy bool) error {
+func validateUserClaims(user UserInfo, claims jwt.RegisteredClaims, maxLifetime time.Duration) error {
 	if strings.TrimSpace(user.ID) == "" || claims.ExpiresAt == nil || claims.IssuedAt == nil || claims.NotBefore == nil {
 		return ErrInvalidToken
 	}
-	legacyClaims := claims.Subject == "" && claims.ID == ""
-	if (!allowLegacy || !legacyClaims) && (claims.Subject == "" || claims.Subject != user.ID || claims.ID == "") {
+	if strings.TrimSpace(claims.Subject) == "" || claims.Subject != user.ID || strings.TrimSpace(claims.ID) == "" {
 		return ErrInvalidToken
 	}
 	if claims.ExpiresAt.Before(claims.IssuedAt.Time) || claims.ExpiresAt.Before(claims.NotBefore.Time) {
@@ -131,12 +180,26 @@ func checkRevocation(ctx context.Context, checker RevocationChecker, tokenID str
 	}
 	revoked, err := checker.IsRevoked(ctx, tokenID)
 	if err != nil {
-		return fmt.Errorf("auth: revocation check failed: %w", err)
+		return classifyRevocationError(err)
 	}
 	if revoked {
 		return ErrTokenRevoked
 	}
 	return nil
+}
+
+func classifyRevocationError(err error) error {
+	if errors.Is(err, ErrAuthBackendUnavailable) {
+		return err
+	}
+	// A checker may also reject a malformed session identity. These remain
+	// credential failures, while dependency failures preserve both identities.
+	for _, credential := range []error{ErrInvalidToken, ErrExpiredToken, ErrTokenRevoked, ErrInvalidRefreshToken, ErrRefreshReplay, ErrSessionExhausted, ErrInvalidIdentity} {
+		if errors.Is(err, credential) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %w", ErrAuthBackendUnavailable, err)
 }
 
 func normalizeSizeLimit(value, fallback int) int {

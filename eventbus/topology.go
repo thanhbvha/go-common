@@ -1,6 +1,11 @@
 package eventbus
 
-import "github.com/thanhbvha/go-common/eventbus/transport"
+import (
+	"slices"
+	"time"
+
+	"github.com/thanhbvha/go-common/v2/eventbus/transport"
+)
 
 // Topology aliases the transport.Topology.
 type Topology = transport.Topology
@@ -85,6 +90,11 @@ func WithConcurrencyKeyLimit(limit int) TopologyOption {
 	return WithOption("eventbus.concurrency_key_limit", limit)
 }
 
+// WithProcessTimeout overrides Config.ProcessTimeout for one task or subscriber.
+func WithProcessTimeout(d time.Duration) TopologyOption {
+	return WithOption("eventbus.process_timeout", d)
+}
+
 // WithMaxPayloadBytes overrides the serialized envelope limit for one topology.
 func WithMaxPayloadBytes(max int) TopologyOption {
 	return WithOption("eventbus.max_payload_bytes", max)
@@ -107,4 +117,22 @@ func delayEnabled(topology Topology) bool {
 // prone; new deployments must use the v2 default.
 func WithLegacyResourceNames() TopologyOption {
 	return WithOption(transport.ResourceNameVersionOption, transport.ResourceNameVersionLegacy)
+}
+
+const subscriberGroupsOption = "eventbus.subscriber_groups"
+
+// WithSubscriberGroups lists the event subscriber groups every producer must
+// provision at Start, even when this process has no local handler for them, so
+// a group that starts later still receives events published before it. It is
+// valid only on DeclareEvent; local Subscribe calls may add further groups.
+// Order and duplicates are normalised so equal declarations compare equal.
+func WithSubscriberGroups(groups ...string) EventOption {
+	groups = slices.Clone(groups)
+	slices.Sort(groups)
+	return WithOption(subscriberGroupsOption, slices.Compact(groups))
+}
+
+func subscriberGroups(topology Topology) []string {
+	groups, _ := topology.Options[subscriberGroupsOption].([]string)
+	return groups
 }

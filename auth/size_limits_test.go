@@ -8,7 +8,7 @@ import (
 )
 
 func TestManagerSizeLimits(t *testing.T) {
-	manager, err := NewManagerWithOptions(ManagerOptions{
+	manager, err := NewManagerWithOptions(ManagerOptions{AllowUnboundTokens: true,
 		SecretKey:      "jwt-secret-key-that-is-at-least-32-bytes",
 		MaxPayloadSize: 128,
 		MaxTokenSize:   256,
@@ -26,7 +26,7 @@ func TestManagerSizeLimits(t *testing.T) {
 }
 
 func TestEncryptedManagerSizeLimits(t *testing.T) {
-	manager, err := NewEncryptedManagerWithOptions(EncryptedManagerOptions{
+	manager, err := NewEncryptedManagerWithOptions(EncryptedManagerOptions{AllowUnboundTokens: true,
 		SecretKey:      "jwt-secret-key-that-is-at-least-32-bytes",
 		AESKey:         "01234567890123456789012345678901",
 		MaxPayloadSize: 128,
