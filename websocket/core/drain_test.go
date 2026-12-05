@@ -65,6 +65,25 @@ func TestConnectionDrainDeadlineForcesCloseAndCountsUnwrittenMessages(t *testing
 	}
 }
 
+// expiredDrainContext models a deadline reached before Done is signaled.
+type expiredDrainContext struct{ context.Context }
+
+func (expiredDrainContext) Deadline() (time.Time, bool) { return time.Time{}, true }
+
+func TestConnectionDrainRetainsDeadlineWhenWriterDone(t *testing.T) {
+	c, _, _ := newRunningTestConnection(t, newMockConn())
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	c.Close("test shutdown")
+	waitConnection(t, c)
+
+	for _, expired := range []context.Context{ctx, expiredDrainContext{t.Context()}} {
+		if err := c.Drain(expired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("drain lost its deadline: %v", err)
+		}
+	}
+}
+
 func TestManagerShutdownDrainsAcceptedOutbound(t *testing.T) {
 	cfg := DefaultManagerConfig()
 	cfg.DisableLifecycleLogging = true

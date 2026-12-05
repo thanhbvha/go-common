@@ -315,6 +315,13 @@ func (c *Connection) Drain(ctx context.Context) (err error) {
 	c.runOnce.Do(c.start)
 	select {
 	case <-c.writerDone:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A blocked Close can finish after the deadline but before cancellation propagates.
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
 		return nil
 	case <-ctx.Done():
 		c.requestClose(0, "Outbound drain deadline")
