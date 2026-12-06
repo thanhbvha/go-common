@@ -5,16 +5,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/thanhbvha/go-common/v2/eventbus"
 )
 
 func TestBusRecoversIntakeCapacityAfterAckResponseLoss(t *testing.T) {
-	backend, rc := delayedBackend(t)
+	mr := miniredis.RunT(t)
+	rc := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rc.Close() })
+	backend := New(rc)
+	now := time.Now()
+	mr.SetTime(now)
+	// This task has one reclaim loop. Age any read-ahead left by an ended
+	// session before the next XAUTOCLAIM, without changing the driver's lease.
+	rc.AddHook(intakeCommandHook{before: func(_ context.Context, cmd goredis.Cmder) error {
+		if cmd.Name() == "xautoclaim" {
+			now = now.Add(5 * time.Minute)
+			mr.SetTime(now)
+		}
+		return nil
+	}})
 	if err := ackOwnedScript.Load(context.Background(), rc).Err(); err != nil {
 		t.Fatal(err)
 	}
-	// Two lost responses exhaust the old session's two permits even though
-	// Redis has already ACKed both sources. Neither source can be reclaimed.
+	// Lost responses leave permits unreleased even though Redis already
+	// ACKed those jobs. A different prefetched job may still need reclaim.
 	hooks := []*postSuccessErrorHook{
 		{commands: map[string]bool{"evalsha": true}, scriptHashes: map[string]bool{ackOwnedScript.Hash(): true}},
 		{commands: map[string]bool{"evalsha": true}, scriptHashes: map[string]bool{ackOwnedScript.Hash(): true}},
@@ -39,8 +55,15 @@ func TestBusRecoversIntakeCapacityAfterAckResponseLoss(t *testing.T) {
 	if err := bus.DeclareTask(task, eventbus.WithOption("redis.block", 10*time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
-	calls := make(chan struct{}, 4)
-	if err := bus.HandleTask(task, func(context.Context, eventbus.Job) error { calls <- struct{}{}; return nil }); err != nil {
+	calls := make(chan string, 4)
+	if err := bus.HandleTask(task, func(ctx context.Context, job eventbus.Job) error {
+		select {
+		case calls <- job.ID():
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -53,9 +76,14 @@ func TestBusRecoversIntakeCapacityAfterAckResponseLoss(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	seen := make(map[string]bool, 4)
 	for range 4 {
 		select {
-		case <-calls:
+		case id := <-calls:
+			if seen[id] {
+				t.Fatal("job handled twice")
+			}
+			seen[id] = true
 		case <-ctx.Done():
 			t.Fatal("consumer stalled after ambiguous ACKs")
 		}
