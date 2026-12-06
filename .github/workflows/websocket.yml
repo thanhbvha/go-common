@@ -3,7 +3,7 @@ name: websocket
 on:
   pull_request:
   push:
-    branches: [main, 'v2-production']
+    branches: [main]
   workflow_dispatch:
 
 jobs:

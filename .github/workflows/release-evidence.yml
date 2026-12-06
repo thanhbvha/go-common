@@ -19,6 +19,8 @@ jobs:
       - name: security
         run: python3 .github/scripts/release-evidence.py run security -- bash .github/scripts/security-gate.sh
       - name: fuzz
+        env:
+          GOTOOLCHAIN: go1.27.4 # Includes the fuzz deadline fix (golang/go#75804).
         run: python3 .github/scripts/release-evidence.py run fuzz -- bash .github/scripts/test-fuzz.sh
       - name: databases
         run: python3 .github/scripts/release-evidence.py run databases -- bash .github/scripts/test-databases.sh
