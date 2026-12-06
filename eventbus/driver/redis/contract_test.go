@@ -3,7 +3,6 @@ package redis
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -18,7 +17,12 @@ func TestRedisTransportContract(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rc := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rc.Close() })
-	var ambiguityClients sync.Map
+	// Install the hook before workers start; arm it without replacing their client.
+	fault := &postSuccessErrorHook{
+		commands: map[string]bool{"evalsha": true}, scriptHashes: map[string]bool{transferScript.Hash(): true},
+	}
+	fault.fired.Store(true)
+	rc.AddHook(fault)
 	transportcontract.Run(t, transportcontract.Harness{
 		New: func(t *testing.T) transport.Transport {
 			backend := New(rc)
@@ -44,20 +48,15 @@ func TestRedisTransportContract(t *testing.T) {
 			backend := tr.(*redisTransport)
 			switch phase {
 			case transportcontract.AmbiguityArm:
-				faultClient := goredis.NewClient(rc.Options())
-				if err := transferScript.Load(context.Background(), faultClient).Err(); err != nil {
+				if err := transferScript.Load(context.Background(), rc).Err(); err != nil {
 					t.Fatal(err)
 				}
-				faultClient.AddHook(&postSuccessErrorHook{
-					commands: map[string]bool{"evalsha": true}, scriptHashes: map[string]bool{transferScript.Hash(): true},
-				})
-				ambiguityClients.Store(backend, faultClient)
-				backend.rc = faultClient
+				fault.fired.Store(false)
+				t.Cleanup(func() { fault.fired.Store(true) })
 				return transportcontract.AmbiguityState{}
 			case transportcontract.AmbiguityObserve, transportcontract.AmbiguityFinal:
-				if value, ok := ambiguityClients.LoadAndDelete(backend); ok {
-					backend.rc = rc
-					_ = value.(*goredis.Client).Close()
+				if phase == transportcontract.AmbiguityObserve && !fault.fired.Load() {
+					t.Fatal("post-commit response loss was not injected")
 				}
 				stats, err := backend.Stats(context.Background(), topo)
 				if err != nil && !errors.Is(err, transport.ErrNotSupported) {
