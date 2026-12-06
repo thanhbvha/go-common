@@ -3,7 +3,7 @@ name: websocket
 on:
   pull_request:
   push:
-    branches: [main, 'fix/v2-ci-race-fuzz']
+    branches: [main]
   workflow_dispatch:
 
 jobs:

@@ -1,7 +1,7 @@
 name: quality
 on:
   push:
-    branches: [main, 'fix/v2-ci-race-fuzz']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
